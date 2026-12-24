@@ -1,0 +1,1568 @@
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type ClipboardEvent,
+  type DragEvent,
+  type KeyboardEvent,
+} from 'react';
+import {
+  ALLOWED_TTL_SECONDS,
+  DEFAULT_TTL_SECONDS,
+  LIMITS,
+  type AllowedTtlSeconds,
+} from '../shared/constants';
+import type {
+  ClipDetail,
+  ClipSummary,
+  SessionResponse,
+  SiteStatusSnapshot,
+  UsageSnapshot,
+} from '../shared/types';
+import { ApiClientError, ClipBridgeApi, generateIdempotencyKey } from './api';
+import { LazyThumb } from './components/LazyThumb';
+import {
+  formatBytes,
+  formatRemainingTtl,
+  formatTimestamp,
+  formatTtlOption,
+  utf8ByteLength,
+} from './format';
+import {
+  ImageProcessError,
+  convertBlobToPngForClipboard,
+  processImageForUpload,
+  type ProcessedImageBundle,
+} from './imageProcessor';
+import { detectSuspectedSecrets } from './secretGuard';
+import { TabSyncCoordinator } from './syncManager';
+
+type FilterKind = 'all' | 'text' | 'image';
+
+const DEVICE_ALIAS_STORAGE_KEY = 'clip-bridge:device-alias';
+const LAST_USER_HASH_KEY = 'clip-bridge:session-marker';
+
+function readStoredDeviceAlias(): string {
+  try {
+    const saved = window.localStorage.getItem(DEVICE_ALIAS_STORAGE_KEY);
+    if (saved && saved.trim().length > 0) {
+      return saved.trim().slice(0, LIMITS.DEVICE_ALIAS_MAX_CHARS);
+    }
+  } catch {
+    // Ignore storage access errors in restricted browsers
+  }
+  return '本机设备';
+}
+
+function writeStoredDeviceAlias(alias: string): void {
+  try {
+    window.localStorage.setItem(DEVICE_ALIAS_STORAGE_KEY, alias);
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
+function clearNonContentPreferences(): void {
+  try {
+    window.localStorage.removeItem(DEVICE_ALIAS_STORAGE_KEY);
+    window.localStorage.removeItem(LAST_USER_HASH_KEY);
+  } catch {
+    // Ignore
+  }
+}
+
+export function App() {
+  const apiRef = useRef<ClipBridgeApi | null>(null);
+  if (!apiRef.current) {
+    apiRef.current = new ClipBridgeApi();
+  }
+  const api = apiRef.current;
+
+  const [authState, setAuthState] = useState<'loading' | 'ready' | 'unauthenticated' | 'error'>('loading');
+  const [authErrorMessage, setAuthErrorMessage] = useState<string>('');
+  const [session, setSession] = useState<SessionResponse | null>(null);
+  const [usage, setUsage] = useState<UsageSnapshot | null>(null);
+  const [siteStatus, setSiteStatus] = useState<SiteStatusSnapshot | null>(null);
+  const [revision, setRevision] = useState<number>(0);
+  const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
+  const [serverOffsetMs, setServerOffsetMs] = useState<number>(0);
+  const [offlineBanner, setOfflineBanner] = useState<string | null>(null);
+
+  // Device alias (non-content preference only)
+  const [deviceAlias, setDeviceAlias] = useState<string>(readStoredDeviceAlias);
+
+  // Composer state
+  const [draftText, setDraftText] = useState<string>('');
+  const [draftIdempotencyKey, setDraftIdempotencyKey] = useState<string>(generateIdempotencyKey);
+  const [ttlSeconds, setTtlSeconds] = useState<AllowedTtlSeconds>(DEFAULT_TTL_SECONDS);
+  const [stagedImage, setStagedImage] = useState<ProcessedImageBundle | null>(null);
+  const [imageProcessing, setImageProcessing] = useState<boolean>(false);
+  const [sending, setSending] = useState<boolean>(false);
+  const [composerFeedback, setComposerFeedback] = useState<{
+    readonly tone: 'warn' | 'danger' | 'info';
+    readonly text: string;
+  } | null>(null);
+  const [dragActive, setDragActive] = useState<boolean>(false);
+
+  // Feed & filter state
+  const [filterKind, setFilterKind] = useState<FilterKind>('all');
+  const [items, setItems] = useState<readonly ClipSummary[]>([]);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [loadingList, setLoadingList] = useState<boolean>(false);
+  const [loadingMore, setLoadingMore] = useState<boolean>(false);
+
+  // Detail & image state
+  const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
+  const [detailClip, setDetailClip] = useState<ClipDetail | null>(null);
+  const [loadingDetail, setLoadingDetail] = useState<boolean>(false);
+  const [detailImageUrl, setDetailImageUrl] = useState<string | null>(null);
+  const [detailImageBlob, setDetailImageBlob] = useState<Blob | null>(null);
+  const [loadingDetailImage, setLoadingDetailImage] = useState<boolean>(false);
+  const [detailFeedback, setDetailFeedback] = useState<{
+    readonly tone: 'warn' | 'danger' | 'info';
+    readonly text: string;
+  } | null>(null);
+
+  // Thumbnail object URLs (in-memory only, revoked on delete/expiry/logout)
+  const [thumbUrls, setThumbUrls] = useState<Readonly<Record<string, string>>>({});
+  const thumbUrlsRef = useRef<Map<string, string>>(new Map());
+  const thumbInflightRef = useRef<Set<string>>(new Set());
+  const detailImageUrlRef = useRef<string | null>(null);
+  const stagedImageRef = useRef<ProcessedImageBundle | null>(null);
+
+  // Privacy veil & UI modals
+  const [privacyMasked, setPrivacyMasked] = useState<boolean>(false);
+  const [verifyingResume, setVerifyingResume] = useState<boolean>(false);
+  const [toast, setToast] = useState<string | null>(null);
+  const [nowTickMs, setNowTickMs] = useState<number>(() => Date.now());
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const clearDialogRef = useRef<HTMLDialogElement | null>(null);
+  const lightboxDialogRef = useRef<HTMLDialogElement | null>(null);
+  const coordinatorRef = useRef<TabSyncCoordinator | null>(null);
+  const resumeGeneration = useRef(0);
+  const listGeneration = useRef(0);
+  const revisionRef = useRef<number>(0);
+  const filterKindRef = useRef<FilterKind>('all');
+  const selectedClipIdRef = useRef<string | null>(null);
+
+  revisionRef.current = revision;
+  filterKindRef.current = filterKind;
+  selectedClipIdRef.current = selectedClipId;
+  stagedImageRef.current = stagedImage;
+
+  const showToast = useCallback((message: string) => {
+    setToast(message);
+  }, []);
+
+  useEffect(() => {
+    if (!toast) return;
+    const timer = window.setTimeout(() => setToast(null), 2600);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
+
+  const revokeDetailImageUrl = useCallback(() => {
+    if (detailImageUrlRef.current) {
+      URL.revokeObjectURL(detailImageUrlRef.current);
+      detailImageUrlRef.current = null;
+    }
+    setDetailImageUrl(null);
+    setDetailImageBlob(null);
+  }, []);
+
+  const revokeAllObjectUrls = useCallback(() => {
+    for (const url of thumbUrlsRef.current.values()) {
+      URL.revokeObjectURL(url);
+    }
+    thumbUrlsRef.current.clear();
+    thumbInflightRef.current.clear();
+    setThumbUrls({});
+
+    revokeDetailImageUrl();
+
+    if (stagedImageRef.current) {
+      URL.revokeObjectURL(stagedImageRef.current.previewUrl);
+      stagedImageRef.current = null;
+    }
+    setStagedImage(null);
+  }, [revokeDetailImageUrl]);
+
+  const wipeAllClientState = useCallback(
+    (reason: string, isLogout = false) => {
+      resumeGeneration.current++;
+      listGeneration.current++;
+      revokeAllObjectUrls();
+      api.clearCsrfToken();
+      setSession(null);
+      setUsage(null);
+      setSiteStatus(null);
+      setItems([]);
+      setNextCursor(null);
+      setSelectedClipId(null);
+      setDetailClip(null);
+      setDraftText('');
+      setDraftIdempotencyKey(generateIdempotencyKey());
+      setComposerFeedback(null);
+      setDetailFeedback(null);
+      setPrivacyMasked(false);
+      setVerifyingResume(false);
+      if (isLogout) {
+        clearNonContentPreferences();
+      }
+      setAuthState('unauthenticated');
+      setAuthErrorMessage(reason);
+    },
+    [api, revokeAllObjectUrls],
+  );
+
+  const handleApiFailure = useCallback(
+    (err: unknown, fallbackMessage: string): string => {
+      if (err instanceof ApiClientError) {
+        if (err.isAuthExpired) {
+          wipeAllClientState('登录会话已失效或已退出，为保护数据已清空当前页面，请重新登录。');
+          return err.message;
+        }
+        if (err.isNetworkError) {
+          setOfflineBanner('当前网络不可达，正在显示离线前的记录列表。');
+          return err.message;
+        }
+        return err.message;
+      }
+      return fallbackMessage;
+    },
+    [wipeAllClientState],
+  );
+
+  const loadClips = useCallback(
+    async (kind: FilterKind, cursor?: string | null) => {
+      const generation = ++listGeneration.current;
+      const append = Boolean(cursor);
+      if (append) {
+        setLoadingMore(true);
+      } else {
+        setLoadingList(true);
+      }
+
+      try {
+        const res = await api.listClips({ kind, cursor: cursor ?? null, limit: LIMITS.DEFAULT_PAGE_SIZE });
+        if (generation !== listGeneration.current) return false;
+        setOfflineBanner(null);
+        setServerOffsetMs(res.serverTime - Date.now());
+        setLastSyncedAt(Date.now());
+        setRevision(res.revision);
+        setUsage(res.usage);
+        setSiteStatus(res.siteStatus);
+        coordinatorRef.current?.setSyncMode(res.siteStatus.syncMode);
+
+        setItems((prev) => {
+          const nextItems = append ? [...prev, ...res.items] : [...res.items];
+          // Prune stale thumbnail URLs for items no longer present
+          const activeIds = new Set(nextItems.map((item) => item.id));
+          let revokedAny = false;
+          for (const [id, url] of thumbUrlsRef.current.entries()) {
+            if (!activeIds.has(id)) {
+              URL.revokeObjectURL(url);
+              thumbUrlsRef.current.delete(id);
+              revokedAny = true;
+            }
+          }
+          if (revokedAny) {
+            setThumbUrls(Object.fromEntries(thumbUrlsRef.current.entries()));
+          }
+
+          // Close detail view if the selected item was deleted or expired
+          if (selectedClipIdRef.current && !activeIds.has(selectedClipIdRef.current)) {
+            setSelectedClipId(null);
+            setDetailClip(null);
+            revokeDetailImageUrl();
+          }
+          return nextItems;
+        });
+        setNextCursor(res.nextCursor);
+        return true;
+      } catch (err) {
+        const msg = handleApiFailure(err, '加载记录列表失败。');
+        if (!(err instanceof ApiClientError && err.isAuthExpired)) {
+          showToast(msg);
+        }
+        return false;
+      } finally {
+        if (generation === listGeneration.current) {
+          setLoadingList(false);
+          setLoadingMore(false);
+        }
+      }
+    },
+    [api, handleApiFailure, revokeDetailImageUrl, showToast],
+  );
+
+  const openClipDetail = useCallback(
+    async (clip: ClipSummary) => {
+      selectedClipIdRef.current = clip.id;
+      setSelectedClipId(clip.id);
+      setDetailClip(null);
+      setDetailFeedback(null);
+      setLoadingDetail(true);
+      revokeDetailImageUrl();
+
+      try {
+        const { clip: full, serverTime } = await api.getClipDetail(clip.id);
+        if (selectedClipIdRef.current !== clip.id) return;
+        setServerOffsetMs(serverTime - Date.now());
+        setDetailClip(full);
+        setLoadingDetail(false);
+
+        if (full.kind === 'image') {
+          setLoadingDetailImage(true);
+          try {
+            const blob = await api.fetchClipBlob(full.id, 'image');
+            // Guard against rapid selection change while image was downloading
+            if (selectedClipIdRef.current !== full.id) {
+              return;
+            }
+            const url = URL.createObjectURL(blob);
+            detailImageUrlRef.current = url;
+            setDetailImageUrl(url);
+            setDetailImageBlob(blob);
+          } catch (imgErr) {
+            const msg = handleApiFailure(imgErr, '加载大图失败。');
+            setDetailFeedback({ tone: 'danger', text: msg });
+          } finally {
+            setLoadingDetailImage(false);
+          }
+        }
+      } catch (err) {
+        setLoadingDetail(false);
+        if (err instanceof ApiClientError && err.status === 404) {
+          setSelectedClipId(null);
+          setDetailClip(null);
+          setItems((prev) => prev.filter((item) => item.id !== clip.id));
+          showToast('该记录已过期或已被其他设备删除。');
+          return;
+        }
+        const msg = handleApiFailure(err, '获取记录详情失败。');
+        setDetailFeedback({ tone: 'danger', text: msg });
+      }
+    },
+    [api, handleApiFailure, revokeDetailImageUrl, showToast],
+  );
+
+  const requestThumbnail = useCallback(
+    async (clipId: string) => {
+      if (thumbUrlsRef.current.has(clipId) || thumbInflightRef.current.has(clipId)) {
+        return;
+      }
+      thumbInflightRef.current.add(clipId);
+      try {
+        const blob = await api.fetchClipBlob(clipId, 'thumb');
+        const url = URL.createObjectURL(blob);
+        thumbUrlsRef.current.set(clipId, url);
+        setThumbUrls((prev) => ({ ...prev, [clipId]: url }));
+      } catch (err) {
+        if (err instanceof ApiClientError && err.status === 404) {
+          setItems((prev) => prev.filter((item) => item.id !== clipId));
+        } else {
+          handleApiFailure(err, '加载缩略图失败。');
+        }
+      } finally {
+        thumbInflightRef.current.delete(clipId);
+      }
+    },
+    [api, handleApiFailure],
+  );
+
+  const pruneLocallyExpired = useCallback(
+    (effectiveServerNow: number) => {
+      setItems((prev) => {
+        const kept = prev.filter((item) => item.expiresAt > effectiveServerNow);
+        if (kept.length === prev.length) return prev;
+        const keptIds = new Set(kept.map((item) => item.id));
+        for (const [id, url] of thumbUrlsRef.current.entries()) {
+          if (!keptIds.has(id)) {
+            URL.revokeObjectURL(url);
+            thumbUrlsRef.current.delete(id);
+          }
+        }
+        setThumbUrls(Object.fromEntries(thumbUrlsRef.current.entries()));
+        if (selectedClipIdRef.current && !keptIds.has(selectedClipIdRef.current)) {
+          setSelectedClipId(null);
+          setDetailClip(null);
+          revokeDetailImageUrl();
+        }
+        return kept;
+      });
+    },
+    [revokeDetailImageUrl],
+  );
+
+  const runSyncCheck = useCallback(async () => {
+    try {
+      const syncRes = await api.getSync();
+      setOfflineBanner(null);
+      setServerOffsetMs(syncRes.serverTime - Date.now());
+      setLastSyncedAt(Date.now());
+      setUsage(syncRes.usage);
+      setSiteStatus(syncRes.siteStatus);
+      coordinatorRef.current?.setSyncMode(syncRes.siteStatus.syncMode);
+      pruneLocallyExpired(syncRes.serverTime);
+
+      if (syncRes.revision !== revisionRef.current) {
+        if (!(await loadClips(filterKindRef.current))) return null;
+      }
+      return syncRes;
+    } catch (err) {
+      handleApiFailure(err, '同步状态失败。');
+      return null;
+    }
+  }, [api, handleApiFailure, loadClips, pruneLocallyExpired]);
+
+  // Initial session bootstrap
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const sess = await api.getSession();
+        if (!active) return;
+
+        // Detect account switch in same browser and clear previous device alias marker
+        try {
+          const prevMarker = window.localStorage.getItem(LAST_USER_HASH_KEY);
+          if (prevMarker && prevMarker !== sess.user.id) {
+            clearNonContentPreferences();
+            setDeviceAlias('本机设备');
+          }
+          window.localStorage.setItem(LAST_USER_HASH_KEY, sess.user.id);
+        } catch {
+          // Ignore storage errors
+        }
+
+        setSession(sess);
+        setUsage(sess.usage);
+        setSiteStatus(sess.siteStatus);
+        setRevision(sess.revision);
+        setServerOffsetMs(sess.serverTime - Date.now());
+        setLastSyncedAt(Date.now());
+        setAuthState('ready');
+        await loadClips('all');
+      } catch (err) {
+        if (!active) return;
+        if (err instanceof ApiClientError && err.isAuthExpired) {
+          setAuthState('unauthenticated');
+          setAuthErrorMessage(err.message);
+        } else {
+          setAuthState('error');
+          setAuthErrorMessage(
+            err instanceof Error ? err.message : '无法连接服务，请稍后重试。',
+          );
+        }
+      }
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, [api, loadClips]);
+
+  // Set up multi-tab coordinator & visibility privacy veil when authenticated
+  useEffect(() => {
+    if (authState !== 'ready' || !session) return;
+
+    const coordinator = new TabSyncCoordinator(session.user.id, {
+      onPollNeeded: () => runSyncCheck(),
+      onRemoteSyncState: (payload) => {
+        setOfflineBanner(null);
+        setServerOffsetMs(payload.serverTime - Date.now());
+        setLastSyncedAt(Date.now());
+        setUsage(payload.usage);
+        setSiteStatus(payload.siteStatus);
+        coordinator.setSyncMode(payload.siteStatus.syncMode);
+        pruneLocallyExpired(payload.serverTime);
+        if (payload.revision !== revisionRef.current) {
+          void loadClips(filterKindRef.current);
+        }
+      },
+      onRemoteMutation: (remoteRevision) => {
+        if (remoteRevision !== revisionRef.current) {
+          void loadClips(filterKindRef.current);
+        }
+      },
+      onRemoteLogout: () => {
+        wipeAllClientState('您已在其他标签页退出登录，当前页面已自动清空。', true);
+      },
+      onVisibilityChange: (visible) => {
+        const generation = ++resumeGeneration.current;
+        setPrivacyMasked(true);
+        clearDialogRef.current?.close();
+        lightboxDialogRef.current?.close();
+        if (!visible) return;
+        setVerifyingResume(true);
+        void runSyncCheck().then((result) => {
+          if (generation !== resumeGeneration.current || document.hidden) return;
+          if (!result) {
+            wipeAllClientState('暂时无法重新验证账号，请连接网络后重新登录。');
+            return;
+          }
+          setVerifyingResume(false);
+          setPrivacyMasked(false);
+        });
+      },
+    });
+
+    coordinator.setSyncMode(session.siteStatus.syncMode);
+    coordinatorRef.current = coordinator;
+
+    return () => {
+      coordinator.destroy();
+      coordinatorRef.current = null;
+    };
+  }, [authState, loadClips, pruneLocallyExpired, runSyncCheck, session, wipeAllClientState]);
+
+  // Local TTL countdown & auto-pruning ticker (no network request!)
+  useEffect(() => {
+    if (authState !== 'ready') return;
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      setNowTickMs(now);
+      pruneLocallyExpired(now + serverOffsetMs);
+    }, 10_000);
+    return () => window.clearInterval(timer);
+  }, [authState, pruneLocallyExpired, serverOffsetMs]);
+
+  // Revoke all object URLs on unmount
+  useEffect(() => {
+    return () => {
+      revokeAllObjectUrls();
+    };
+  }, [revokeAllObjectUrls]);
+
+  // Composer handlers
+  const handleDeviceAliasChange = (event: ChangeEvent<HTMLInputElement>) => {
+    const val = event.target.value.slice(0, LIMITS.DEVICE_ALIAS_MAX_CHARS);
+    setDeviceAlias(val);
+    writeStoredDeviceAlias(val.trim() || '本机设备');
+  };
+
+  const clearStagedImage = useCallback(() => {
+    if (stagedImageRef.current) {
+      URL.revokeObjectURL(stagedImageRef.current.previewUrl);
+      stagedImageRef.current = null;
+    }
+    setStagedImage(null);
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+    }
+  }, []);
+
+  const stageImageFile = useCallback(
+    async (file: Blob) => {
+      setComposerFeedback(null);
+      setImageProcessing(true);
+      clearStagedImage();
+      try {
+        const bundle = await processImageForUpload(file);
+        setStagedImage(bundle);
+        setDraftIdempotencyKey(generateIdempotencyKey());
+      } catch (err) {
+        const msg =
+          err instanceof ImageProcessError
+            ? err.message
+            : '图片处理失败，请确认文件为静态 PNG、JPEG 或 WebP 格式。';
+        setComposerFeedback({ tone: 'danger', text: msg });
+      } finally {
+        setImageProcessing(false);
+      }
+    },
+    [clearStagedImage],
+  );
+
+  const handleFileInputChange = (event: ChangeEvent<HTMLInputElement>) => {
+    const files = event.target.files;
+    if (!files || files.length === 0) return;
+    if (files.length > 1) {
+      setComposerFeedback({ tone: 'warn', text: '每次仅支持发送一张图片，请单独选择。' });
+      event.target.value = '';
+      return;
+    }
+    const file = files[0];
+    if (file) {
+      void stageImageFile(file);
+    }
+  };
+
+  const handlePasteInTextarea = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+    const dt = event.clipboardData;
+    if (!dt) return;
+    const imageFiles: File[] = [];
+    for (const item of Array.from(dt.items)) {
+      if (item.kind === 'file' && item.type.startsWith('image/')) {
+        const file = item.getAsFile();
+        if (file) imageFiles.push(file);
+      }
+    }
+    if (imageFiles.length > 1) {
+      event.preventDefault();
+      setComposerFeedback({ tone: 'warn', text: '一次仅支持粘贴一张图片。' });
+      return;
+    }
+    if (imageFiles.length === 1 && imageFiles[0]) {
+      event.preventDefault();
+      void stageImageFile(imageFiles[0]);
+    }
+  };
+
+  const handleDrop = (event: DragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    setDragActive(false);
+    const files = Array.from(event.dataTransfer.files);
+    if (files.length === 0) return;
+    if (files.length > 1) {
+      setComposerFeedback({ tone: 'warn', text: '一次仅支持拖放一张静态图片。' });
+      return;
+    }
+    const file = files[0];
+    if (file) {
+      void stageImageFile(file);
+    }
+  };
+
+  const handleManualPasteButton = async () => {
+    setComposerFeedback(null);
+    if (!navigator.clipboard) {
+      setComposerFeedback({
+        tone: 'warn',
+        text: '当前浏览器不支持剪贴板 API，请点击输入框后按 Ctrl/Cmd + V 手动粘贴。',
+      });
+      return;
+    }
+
+    try {
+      if (typeof navigator.clipboard.read === 'function') {
+        const clipItems = await navigator.clipboard.read();
+        for (const clipItem of clipItems) {
+          const imgType = clipItem.types.find(
+            (t) => t === 'image/png' || t === 'image/jpeg' || t === 'image/webp',
+          );
+          if (imgType) {
+            const blob = await clipItem.getType(imgType);
+            await stageImageFile(blob);
+            return;
+          }
+          if (clipItem.types.includes('text/plain')) {
+            const textBlob = await clipItem.getType('text/plain');
+            const text = await textBlob.text();
+            setDraftText((prev) => (prev ? `${prev}\n${text}` : text));
+            setDraftIdempotencyKey(generateIdempotencyKey());
+            return;
+          }
+        }
+      }
+      const text = await navigator.clipboard.readText();
+      if (text) {
+        setDraftText((prev) => (prev ? `${prev}\n${text}` : text));
+        setDraftIdempotencyKey(generateIdempotencyKey());
+      } else {
+        setComposerFeedback({ tone: 'info', text: '系统剪贴板当前为空或没有可读取的文本/图片。' });
+      }
+    } catch {
+      setComposerFeedback({
+        tone: 'warn',
+        text: '浏览器或设备策略拒绝了剪贴板读取权限，请直接聚焦输入框并按 Ctrl/Cmd + V 粘贴。',
+      });
+    }
+  };
+
+  const textByteCount = useMemo(() => utf8ByteLength(draftText), [draftText]);
+  const suspectedSecrets = useMemo(() => detectSuspectedSecrets(draftText), [draftText]);
+
+  const handleSend = async () => {
+    if (sending || imageProcessing) return;
+    setComposerFeedback(null);
+
+    if (siteStatus && !siteStatus.writesAllowed) {
+      setComposerFeedback({
+        tone: 'danger',
+        text: siteStatus.reason ?? '站点容量已达保护上限，当前暂停新增，请清理旧记录。',
+      });
+      return;
+    }
+
+    const effectiveAlias = deviceAlias.trim() || '本机设备';
+
+    if (stagedImage) {
+      setSending(true);
+      try {
+        const res = await api.createImageClip({
+          bundle: stagedImage,
+          deviceAlias: effectiveAlias,
+          ttlSeconds,
+          idempotencyKey: draftIdempotencyKey,
+        });
+        clearStagedImage();
+        setDraftIdempotencyKey(generateIdempotencyKey());
+        setRevision(res.revision);
+        setUsage(res.usage);
+        setServerOffsetMs(res.serverTime - Date.now());
+        setLastSyncedAt(Date.now());
+        coordinatorRef.current?.broadcastMutation(res.revision);
+        await loadClips(filterKind);
+        showToast(res.idempotentReplay ? '已确认该图片此前发送成功' : '图片已加密发送');
+      } catch (err) {
+        const msg = handleApiFailure(err, '发送图片失败，已保留当前预览。');
+        setComposerFeedback({ tone: 'danger', text: msg });
+      } finally {
+        setSending(false);
+      }
+      return;
+    }
+
+    if (draftText.trim().length === 0) {
+      setComposerFeedback({ tone: 'warn', text: '不能发送空白文本，请输入内容或选择图片。' });
+      return;
+    }
+
+    if (textByteCount > LIMITS.TEXT_MAX_BYTES) {
+      setComposerFeedback({
+        tone: 'danger',
+        text: `文本大小已超过 64 KiB 上限（当前 ${formatBytes(textByteCount)}），请删减后再发送。`,
+      });
+      return;
+    }
+
+    if (suspectedSecrets.length > 0) {
+      const labels = suspectedSecrets.map((s) => s.label).join('、');
+      setComposerFeedback({
+        tone: 'danger',
+        text: `已在本地拦截发送：检测到疑似凭据（${labels}）。请勿通过个人剪贴板传输密码、密钥或令牌。`,
+      });
+      return;
+    }
+
+    setSending(true);
+    try {
+      const res = await api.createTextClip({
+        text: draftText,
+        deviceAlias: effectiveAlias,
+        ttlSeconds,
+        idempotencyKey: draftIdempotencyKey,
+      });
+      setDraftText('');
+      setDraftIdempotencyKey(generateIdempotencyKey());
+      setRevision(res.revision);
+      setUsage(res.usage);
+      setServerOffsetMs(res.serverTime - Date.now());
+      setLastSyncedAt(Date.now());
+      coordinatorRef.current?.broadcastMutation(res.revision);
+      await loadClips(filterKind);
+      showToast(res.idempotentReplay ? '已确认该文本此前发送成功' : '文本已加密发送');
+    } catch (err) {
+      // Keep draftText and draftIdempotencyKey intact on failure so retries are idempotent!
+      const msg = handleApiFailure(err, '发送文本失败，草稿已保留。');
+      setComposerFeedback({ tone: 'danger', text: msg });
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleTextareaKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+      event.preventDefault();
+      void handleSend();
+    }
+  };
+
+  const handleFilterChange = (nextKind: FilterKind) => {
+    setFilterKind(nextKind);
+    void loadClips(nextKind);
+  };
+
+  const handleCopyText = async (text: string) => {
+    try {
+      if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+        throw new Error('浏览器未开放剪贴板写入接口');
+      }
+      await navigator.clipboard.writeText(text);
+      showToast('已复制文本到剪贴板');
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : '浏览器或设备策略限制';
+      setDetailFeedback({
+        tone: 'warn',
+        text: `自动复制失败（${reason}），您可以手动选中下方纯文本内容进行复制。`,
+      });
+    }
+  };
+
+  const handleCopyImage = async () => {
+    if (!detailImageBlob) return;
+    setDetailFeedback(null);
+    if (
+      !navigator.clipboard ||
+      typeof navigator.clipboard.write !== 'function' ||
+      typeof ClipboardItem === 'undefined'
+    ) {
+      setDetailFeedback({
+        tone: 'warn',
+        text: '当前浏览器不支持复制图片到系统剪贴板，预览已保留，您可使用「下载图片」保存。',
+      });
+      return;
+    }
+
+    try {
+      const pngBlob = await convertBlobToPngForClipboard(detailImageBlob);
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlob })]);
+      showToast('已复制图片到剪贴板');
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : '浏览器或设备策略拒绝写入图片';
+      setDetailFeedback({
+        tone: 'warn',
+        text: `复制图片失败（${reason}），预览已保留，您可点击「下载图片」保存。`,
+      });
+    }
+  };
+
+  const handleDownloadImage = () => {
+    if (!detailClip || detailClip.kind !== 'image') return;
+    const ext =
+      detailClip.mimeType === 'image/png'
+        ? 'png'
+        : detailClip.mimeType === 'image/jpeg'
+          ? 'jpg'
+          : 'webp';
+    const anchor = document.createElement('a');
+    anchor.href = detailImageUrl ?? `/api/v1/clips/${encodeURIComponent(detailClip.id)}/image?download=1`;
+    anchor.download = `${detailClip.id}.${ext}`;
+    anchor.rel = 'noopener noreferrer';
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+  };
+
+  const handleDeleteClip = async (clipId: string) => {
+    try {
+      const res = await api.deleteClip(clipId);
+      setRevision(res.revision);
+      setUsage(res.usage);
+      setServerOffsetMs(res.serverTime - Date.now());
+      setLastSyncedAt(Date.now());
+      coordinatorRef.current?.broadcastMutation(res.revision);
+
+      const cachedThumb = thumbUrlsRef.current.get(clipId);
+      if (cachedThumb) {
+        URL.revokeObjectURL(cachedThumb);
+        thumbUrlsRef.current.delete(clipId);
+        setThumbUrls(Object.fromEntries(thumbUrlsRef.current.entries()));
+      }
+      setItems((prev) => prev.filter((item) => item.id !== clipId));
+      if (selectedClipIdRef.current === clipId) {
+        setSelectedClipId(null);
+        setDetailClip(null);
+        revokeDetailImageUrl();
+      }
+      showToast('记录已删除');
+    } catch (err) {
+      const msg = handleApiFailure(err, '删除记录失败。');
+      showToast(msg);
+    }
+  };
+
+  const handleConfirmClearAll = async () => {
+    clearDialogRef.current?.close();
+    try {
+      const res = await api.clearAllClips();
+      revokeAllObjectUrls();
+      setItems([]);
+      setNextCursor(null);
+      setSelectedClipId(null);
+      setDetailClip(null);
+      setRevision(res.revision);
+      setUsage(res.usage);
+      setServerOffsetMs(res.serverTime - Date.now());
+      setLastSyncedAt(Date.now());
+      coordinatorRef.current?.broadcastMutation(res.revision);
+      showToast(`已清空全部 ${res.deletedCount} 条记录`);
+    } catch (err) {
+      const msg = handleApiFailure(err, '清空全部记录失败。');
+      showToast(msg);
+    }
+  };
+
+  const handleLogout = async () => {
+    coordinatorRef.current?.broadcastLogout();
+    let logoutUrl = '/cdn-cgi/access/logout';
+    try {
+      const res = await api.logout();
+      logoutUrl = res.logoutUrl;
+    } catch {
+      // Proceed to clear local state regardless
+    }
+    wipeAllClientState('您已退出登录，当前页面的内容、缩略图和草稿均已清除。', true);
+    if (window.location.protocol === 'https:') {
+      window.location.assign(logoutUrl);
+    }
+  };
+
+  // Loading / Auth Gates
+  if (authState === 'loading') {
+    return (
+      <main className="gate-screen">
+        <section className="gate-card">
+          <div className="brand-group">
+            <div className="brand-mark">CB</div>
+            <div>
+              <h1 className="brand-title">Clip Bridge</h1>
+              <p className="brand-subtitle">正在校验 Cloudflare Access 个人身份…</p>
+            </div>
+          </div>
+        </section>
+      </main>
+    );
+  }
+
+  if (authState === 'unauthenticated' || authState === 'error' || !session) {
+    return (
+      <main className="gate-screen">
+        <section className="gate-card" role="alert">
+          <div className="brand-group">
+            <div className="brand-mark">CB</div>
+            <div>
+              <h1 className="brand-title">Clip Bridge · 个人双向剪贴板</h1>
+              <p className="brand-subtitle">仅面向获准使用的个人设备，需通过个人邮箱验证码登录</p>
+            </div>
+          </div>
+          <div className="banner banner-danger">
+            <span>{authErrorMessage || '尚未登录或登录态已失效。'}</span>
+          </div>
+          <p style={{ margin: 0, fontSize: 13, color: 'var(--ink-secondary)' }}>
+            为保障数据隔离与隐私安全，登录失效时页面已清空全部正文、缩略图及草稿，未发送内容不会自动补发。
+          </p>
+          <div>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => window.location.reload()}
+            >
+              重新验证登录
+            </button>
+          </div>
+        </section>
+      </main>
+    );
+  }
+
+  const effectiveServerNow = nowTickMs + serverOffsetMs;
+  const usageBytesRatio = usage && usage.maxBytes > 0 ? usage.totalBytes / usage.maxBytes : 0;
+  const usageCountRatio = usage && usage.maxItems > 0 ? usage.itemCount / usage.maxItems : 0;
+  const usageMaxRatio = Math.min(1, Math.max(usageBytesRatio, usageCountRatio));
+  const quotaFillClass =
+    usageMaxRatio >= 0.9 ? 'quota-fill danger' : usageMaxRatio >= 0.7 ? 'quota-fill warn' : 'quota-fill';
+  const normalizedOwnAlias = deviceAlias.trim() || '本机设备';
+
+  return (
+    <div className="app-shell">
+      {/* Header */}
+      <header className="topbar">
+        <div className="brand-group">
+          <div className="brand-mark" aria-hidden="true">
+            CB
+          </div>
+          <div>
+            <h1 className="brand-title">Clip Bridge</h1>
+            <p className="brand-subtitle">个人双向剪贴板 · 仅限获准个人设备与低敏数据</p>
+          </div>
+        </div>
+
+        <div className="account-controls">
+          <div className="account-pill" title="当前登录账号（独立隔离空间）">
+            <span className="account-dot" aria-hidden="true" />
+            <span data-testid="account-email">{session.user.email}</span>
+          </div>
+
+          <label className="device-alias-box">
+            <span className="device-alias-label">本机别名</span>
+            <input
+              type="text"
+              className="device-alias-input"
+              value={deviceAlias}
+              maxLength={LIMITS.DEVICE_ALIAS_MAX_CHARS}
+              onChange={handleDeviceAliasChange}
+              aria-label="本机设备别名"
+              placeholder="如 MacBook"
+            />
+          </label>
+
+          <button type="button" className="btn btn-sm" onClick={() => void handleLogout()}>
+            退出登录
+          </button>
+        </div>
+      </header>
+
+      {/* Site quota / offline banners */}
+      {siteStatus?.reason && (
+        <div
+          className={`banner ${siteStatus.writesAllowed ? 'banner-warn' : 'banner-danger'}`}
+          role="status"
+        >
+          <span>{siteStatus.reason}</span>
+        </div>
+      )}
+
+      {offlineBanner && (
+        <div className="banner banner-warn" role="status">
+          <span>
+            {offlineBanner}
+            {lastSyncedAt ? `（上次同步：${formatTimestamp(lastSyncedAt)}）` : ''}
+          </span>
+        </div>
+      )}
+
+      {/* Unified Composer */}
+      <section
+        className={`composer-card ${dragActive ? 'drag-active' : ''}`}
+        aria-label="发送内容"
+        onDragOver={(e) => {
+          e.preventDefault();
+          setDragActive(true);
+        }}
+        onDragLeave={() => setDragActive(false)}
+        onDrop={handleDrop}
+      >
+        <div className="composer-notice-row">
+          <span className="visibility-tag">该账号下的所有登录设备可见 · 发送前请核对不含敏感凭据</span>
+          <span className={`byte-counter ${textByteCount > LIMITS.TEXT_MAX_BYTES ? 'over' : ''}`}>
+            {formatBytes(textByteCount)} / 64 KiB
+          </span>
+        </div>
+
+        {stagedImage ? (
+          <div className="staged-image-card" data-testid="staged-image-card">
+            <img
+              src={stagedImage.previewUrl}
+              alt="待发送图片压缩预览"
+              className="staged-image-thumb"
+            />
+            <div className="staged-image-meta">
+              <div className="staged-meta-lines">
+                <span>
+                  尺寸：<strong>{stagedImage.imageWidth} × {stagedImage.imageHeight}</strong>
+                </span>
+                <span>
+                  压缩后：<strong>{formatBytes(stagedImage.imageBytes)}</strong>（原图{' '}
+                  {formatBytes(stagedImage.originalBytes)}）
+                </span>
+                <span>缩略图：{formatBytes(stagedImage.thumbBytes)}</span>
+                <span>格式：{stagedImage.imageMime.replace('image/', '').toUpperCase()}（已移除 EXIF）</span>
+              </div>
+              <div className="staged-warning">
+                请核对截图内容不含密码、令牌或受控信息；确认后发送，该账号下的所有登录设备可见。
+              </div>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={sending || (siteStatus ? !siteStatus.writesAllowed : false)}
+                  onClick={() => void handleSend()}
+                >
+                  {sending ? '正在加密发送…' : '确认发送图片'}
+                </button>
+                <button type="button" className="btn btn-sm" onClick={clearStagedImage}>
+                  取消图片
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : (
+          <textarea
+            className="composer-textarea"
+            data-testid="composer-textarea"
+            placeholder="输入文本、代码，或直接粘贴截图 / 拖放 PNG、JPEG、WebP 图片到这里…"
+            value={draftText}
+            onChange={(e) => {
+              setDraftText(e.target.value);
+              setDraftIdempotencyKey(generateIdempotencyKey());
+              if (composerFeedback) setComposerFeedback(null);
+            }}
+            onPaste={handlePasteInTextarea}
+            onKeyDown={handleTextareaKeyDown}
+            disabled={sending || imageProcessing}
+          />
+        )}
+
+        {suspectedSecrets.length > 0 && !stagedImage && (
+          <div className="banner banner-danger" role="alert" data-testid="secret-block-alert">
+            <span>
+              本地安全拦截：检测到疑似凭据（{suspectedSecrets.map((s) => s.label).join('、')}
+              ），已阻止发送。
+            </span>
+          </div>
+        )}
+
+        {composerFeedback && (
+          <div className={`banner banner-${composerFeedback.tone}`} role="alert">
+            <span>{composerFeedback.text}</span>
+          </div>
+        )}
+
+        <div className="composer-actions">
+          <div className="composer-left-tools">
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={sending || imageProcessing}
+              onClick={() => void handleManualPasteButton()}
+            >
+              粘贴
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={sending || imageProcessing}
+              onClick={() => fileInputRef.current?.click()}
+            >
+              {imageProcessing ? '正在压缩图片…' : '选图片'}
+            </button>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp"
+              className="hidden-file-input"
+              onChange={handleFileInputChange}
+            />
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5 }}>
+              <span style={{ color: 'var(--ink-muted)' }}>留存</span>
+              <select
+                className="ttl-select"
+                aria-label="内容留存时长"
+                value={ttlSeconds}
+                onChange={(e) => setTtlSeconds(Number(e.target.value) as AllowedTtlSeconds)}
+              >
+                {ALLOWED_TTL_SECONDS.map((sec) => (
+                  <option key={sec} value={sec}>
+                    {formatTtlOption(sec)}
+                    {sec === DEFAULT_TTL_SECONDS ? '（默认）' : ''}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+
+          <div className="composer-right-tools">
+            <span className="shortcut-hint">Ctrl/Cmd + Enter 发送</span>
+            <button
+              type="button"
+              className="btn btn-primary"
+              data-testid="send-button"
+              disabled={
+                sending ||
+                imageProcessing ||
+                (siteStatus ? !siteStatus.writesAllowed : false) ||
+                (!stagedImage &&
+                  (draftText.trim().length === 0 ||
+                    textByteCount > LIMITS.TEXT_MAX_BYTES ||
+                    suspectedSecrets.length > 0))
+              }
+              onClick={() => void handleSend()}
+            >
+              {sending ? '发送中…' : stagedImage ? '发送图片' : '发送'}
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {/* Toolbar: Filter + Sync + Usage + Clear All */}
+      <section className="toolbar-bar" aria-label="记录筛选与同步状态">
+        <div className="filter-tabs" role="tablist" aria-label="类型筛选">
+          {(
+            [
+              ['all', '全部'],
+              ['text', '文本'],
+              ['image', '图片'],
+            ] as const
+          ).map(([kind, label]) => (
+            <button
+              key={kind}
+              type="button"
+              role="tab"
+              aria-selected={filterKind === kind}
+              className={`filter-tab ${filterKind === kind ? 'active' : ''}`}
+              onClick={() => handleFilterChange(kind)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        <div className="status-cluster">
+          {usage && (
+            <div className="quota-meter" data-testid="usage-meter">
+              <span>
+                已用 {usage.itemCount}/{usage.maxItems} 条 · {formatBytes(usage.totalBytes)}/
+                {formatBytes(usage.maxBytes)}
+              </span>
+              <div className="quota-track" aria-hidden="true">
+                <div
+                  className={quotaFillClass}
+                  style={{ width: `${Math.round(usageMaxRatio * 100)}%` }}
+                />
+              </div>
+            </div>
+          )}
+
+          <span>
+            最近同步：{lastSyncedAt ? formatTimestamp(lastSyncedAt) : '—'}
+            {siteStatus?.syncMode === 'manual_only'
+              ? '（手动模式）'
+              : siteStatus?.syncMode === 'degraded'
+                ? '（低频同步）'
+                : ''}
+          </span>
+
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={loadingList}
+            onClick={() => void loadClips(filterKind)}
+          >
+            {loadingList ? '刷新中…' : '刷新'}
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-danger btn-sm"
+            disabled={items.length === 0}
+            onClick={() => clearDialogRef.current?.showModal()}
+          >
+            清空全部
+          </button>
+        </div>
+      </section>
+
+      {/* Main Two-Column Stream & Detail */}
+      <main className="workspace-grid">
+        <section className="feed-column" aria-label="剪贴板记录列表" data-testid="clip-feed">
+          {items.length === 0 && !loadingList ? (
+            <div className="empty-feed-card">
+              <p style={{ margin: '0 0 6px', fontWeight: 600, color: 'var(--ink-secondary)' }}>
+                当前筛选下暂无记录
+              </p>
+              <p style={{ margin: 0, fontSize: 12.5 }}>
+                在顶部输入框发送一段文本、代码或截图，您登录同一账号的其他设备即可立即看到。
+              </p>
+            </div>
+          ) : (
+            items.map((clip) => {
+              const isLocal = clip.deviceAlias === normalizedOwnAlias;
+              const isSelected = clip.id === selectedClipId;
+              return (
+                <article
+                  key={clip.id}
+                  className={`clip-card ${isSelected ? 'selected' : ''}`}
+                  data-testid={`clip-item-${clip.id}`}
+                  onClick={() => void openClipDetail(clip)}
+                >
+                  <div className="clip-card-header">
+                    <div className="clip-badges">
+                      <span className={`badge ${isLocal ? 'badge-local' : 'badge-remote'}`}>
+                        {isLocal ? '本机' : clip.deviceAlias}
+                      </span>
+                      <span className="badge badge-kind">
+                        {clip.kind === 'text' ? '文本' : '图片'}
+                      </span>
+                    </div>
+                    <span className="clip-time">{formatTimestamp(clip.createdAt)}</span>
+                  </div>
+
+                  {clip.kind === 'text' ? (
+                    <pre className="clip-text-preview">
+                      {privacyMasked ? '••••••••（页面隐藏已遮蔽）' : clip.textPreview}
+                      {!privacyMasked && clip.textTruncated ? '\n…（点击查看完整内容）' : ''}
+                    </pre>
+                  ) : (
+                    <div className="clip-thumb-row">
+                      <LazyThumb
+                        clipId={clip.id}
+                        width={clip.imageWidth}
+                        height={clip.imageHeight}
+                        masked={privacyMasked}
+                        cachedUrl={thumbUrls[clip.id]}
+                        onRequestThumb={requestThumbnail}
+                      />
+                      <div className="clip-img-meta">
+                        <strong>
+                          {clip.imageWidth} × {clip.imageHeight} px
+                        </strong>
+                        <span>
+                          主图 {formatBytes(clip.imageBytes)} ·{' '}
+                          {clip.mimeType.replace('image/', '').toUpperCase()}
+                        </span>
+                        <span style={{ color: 'var(--ink-muted)' }}>点击缩略图加载大图</span>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="clip-card-footer">
+                    <span>
+                      {formatRemainingTtl(clip.expiresAt, effectiveServerNow)} ·{' '}
+                      {formatBytes(clip.payloadBytes)}
+                    </span>
+                    <div
+                      className="clip-card-actions"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      {clip.kind === 'text' && !clip.textTruncated && (
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          onClick={() => void handleCopyText(clip.textPreview)}
+                        >
+                          复制
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        style={{ color: 'var(--danger-ink)' }}
+                        onClick={() => void handleDeleteClip(clip.id)}
+                      >
+                        删除
+                      </button>
+                    </div>
+                  </div>
+                </article>
+              );
+            })
+          )}
+
+          {nextCursor && (
+            <button
+              type="button"
+              className="btn"
+              disabled={loadingMore}
+              onClick={() => void loadClips(filterKind, nextCursor)}
+            >
+              {loadingMore ? '正在加载更多…' : '加载更多记录'}
+            </button>
+          )}
+        </section>
+
+        {/* Right Detail Panel (Sticky on Desktop, Modal Sheet on Mobile) */}
+        <aside
+          className={`detail-panel ${selectedClipId ? 'mobile-open' : ''}`}
+          aria-label="记录详情"
+          data-testid="detail-panel"
+        >
+          {!selectedClipId ? (
+            <div className="detail-empty">
+              <p style={{ margin: '0 0 6px', fontWeight: 600, color: 'var(--ink-secondary)' }}>
+                选择一条记录查看详情
+              </p>
+              <p style={{ margin: 0, fontSize: 12.5 }}>
+                已读记录不会自动销毁，可反复查看、复制或手动删除。点击图片缩略图后按需加载大图。
+              </p>
+            </div>
+          ) : loadingDetail ? (
+            <div className="detail-empty">正在解密加载详情…</div>
+          ) : !detailClip ? (
+            <div className="detail-empty">记录不存在或已过期。</div>
+          ) : (
+            <>
+              <div className="detail-header">
+                <div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <button
+                      type="button"
+                      className="btn btn-sm mobile-back-btn"
+                      onClick={() => {
+                        setSelectedClipId(null);
+                        setDetailClip(null);
+                        revokeDetailImageUrl();
+                      }}
+                    >
+                      返回列表
+                    </button>
+                    <span
+                      className={`badge ${
+                        detailClip.deviceAlias === normalizedOwnAlias
+                          ? 'badge-local'
+                          : 'badge-remote'
+                      }`}
+                    >
+                      {detailClip.deviceAlias === normalizedOwnAlias
+                        ? `本机（${detailClip.deviceAlias}）`
+                        : `来自 ${detailClip.deviceAlias}`}
+                    </span>
+                    <span className="badge badge-kind">
+                      {detailClip.kind === 'text' ? '纯文本' : '静态图片'}
+                    </span>
+                  </div>
+                  <div className="detail-meta-row">
+                    <span>发送于 {formatTimestamp(detailClip.createdAt)}</span>
+                    <span>{formatRemainingTtl(detailClip.expiresAt, effectiveServerNow)}</span>
+                    <span>总计 {formatBytes(detailClip.payloadBytes)}</span>
+                    {detailClip.kind === 'image' && (
+                      <span>
+                        {detailClip.imageWidth} × {detailClip.imageHeight} px
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="detail-actions">
+                  {detailClip.kind === 'text' ? (
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      onClick={() => void handleCopyText(detailClip.text)}
+                    >
+                      一键复制
+                    </button>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={!detailImageUrl}
+                        onClick={() => lightboxDialogRef.current?.showModal()}
+                      >
+                        放大查看
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        disabled={!detailImageBlob}
+                        onClick={() => void handleCopyImage()}
+                      >
+                        复制图片
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={!detailImageUrl}
+                        onClick={handleDownloadImage}
+                      >
+                        下载图片
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-danger btn-sm"
+                    onClick={() => void handleDeleteClip(detailClip.id)}
+                  >
+                    删除
+                  </button>
+                </div>
+              </div>
+
+              {detailFeedback && (
+                <div className={`banner banner-${detailFeedback.tone}`} role="alert">
+                  <span>{detailFeedback.text}</span>
+                </div>
+              )}
+
+              {detailClip.kind === 'text' ? (
+                <pre className="detail-text-body" data-testid="detail-text-body">
+                  {privacyMasked ? '••••••••（页面隐藏已遮蔽）' : detailClip.text}
+                </pre>
+              ) : (
+                <div className="detail-image-stage">
+                  {privacyMasked ? (
+                    <span style={{ color: 'var(--ink-muted)' }}>页面隐藏，预览已遮蔽</span>
+                  ) : loadingDetailImage ? (
+                    <span style={{ color: 'var(--ink-muted)' }}>正在解密加载大图…</span>
+                  ) : detailImageUrl ? (
+                    <img
+                      src={detailImageUrl}
+                      alt={`图片详情 ${detailClip.imageWidth}×${detailClip.imageHeight}`}
+                      className="detail-image-full"
+                      data-testid="detail-image-full"
+                      onClick={() => lightboxDialogRef.current?.showModal()}
+                    />
+                  ) : (
+                    <span style={{ color: 'var(--ink-muted)' }}>图片暂不可用</span>
+                  )}
+                </div>
+              )}
+            </>
+          )}
+        </aside>
+      </main>
+
+      {/* Privacy veil when page is hidden / re-verifying session */}
+      {(privacyMasked || verifyingResume) && (
+        <div className="privacy-veil" role="status" data-testid="privacy-veil">
+          <div className="privacy-veil-card">
+            <h2 style={{ margin: '0 0 8px', fontSize: 16 }}>
+              {verifyingResume ? '正在校验登录态与记录有效期…' : '预览已遮蔽'}
+            </h2>
+            <p style={{ margin: 0, fontSize: 13, color: 'var(--ink-secondary)' }}>
+              页面切入后台时自动隐藏正文与图片预览，返回前台后重新校验登录状态。
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Native Confirm Dialog for Clear All */}
+      <dialog ref={clearDialogRef} className="app-dialog" aria-labelledby="clear-dialog-title">
+        <h2 id="clear-dialog-title" style={{ margin: '0 0 8px', fontSize: 16 }}>
+          确认清空全部记录？
+        </h2>
+        <p style={{ margin: 0, fontSize: 13, color: 'var(--ink-secondary)' }}>
+          将立即删除您空间内的全部文本和图片（所有登录设备下次同步后均会移除）。已复制到本地或已下载的副本无法远程擦除。
+        </p>
+        <div className="dialog-actions">
+          <button
+            type="button"
+            className="btn"
+            onClick={() => clearDialogRef.current?.close()}
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            className="btn btn-danger-solid"
+            data-testid="confirm-clear-all-btn"
+            onClick={() => void handleConfirmClearAll()}
+          >
+            确认清空全部
+          </button>
+        </div>
+      </dialog>
+
+      {/* Native Lightbox Dialog for Image Zoom */}
+      <dialog
+        ref={lightboxDialogRef}
+        className="lightbox-dialog"
+        aria-label="大图预览"
+        onClick={(e) => {
+          if (e.target === lightboxDialogRef.current) {
+            lightboxDialogRef.current?.close();
+          }
+        }}
+      >
+        <div className="lightbox-toolbar">
+          <span>
+            {detailClip?.kind === 'image'
+              ? `${detailClip.imageWidth} × ${detailClip.imageHeight} px · ${formatBytes(detailClip.imageBytes)}`
+              : '图片预览'}
+          </span>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => lightboxDialogRef.current?.close()}
+          >
+            关闭 (Esc)
+          </button>
+        </div>
+        {detailImageUrl && <img src={detailImageUrl} alt="放大预览" className="lightbox-img" />}
+      </dialog>
+
+      {toast && (
+        <div className="toast-pill" role="status" aria-live="polite" data-testid="toast">
+          {toast}
+        </div>
+      )}
+    </div>
+  );
+}

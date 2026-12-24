@@ -1,0 +1,18 @@
+APP_ORIGIN=
+ACCESS_TEAM_DOMAIN=
+
+# Runtime secrets for Clip Bridge (never commit real values!)
+# On Cloudflare Workers, configure these as Worker Secrets (or during Deploy to Cloudflare setup).
+# Leaving ACCESS_AUD or CLIP_ENC_KEYS empty will cause the Worker to fail closed (HTTP 503).
+
+# Cloudflare Access Application Audience (AUD) tag from Zero Trust -> Access -> Applications
+ACCESS_AUD=
+
+# Application-layer AES-GCM-256 encryption key:
+# - First deploy: generate a random 32-byte base64 key with `openssl rand -base64 32`
+# - Key rotation: use versioned JSON {"current":"v2","keys":{"v1":"<old-base64>","v2":"<new-base64>"}}
+# IMPORTANT: Do NOT replace this secret on routine redeploys, or existing encrypted clips cannot be decrypted.
+CLIP_ENC_KEYS=
+
+# Optional defense-in-depth comma-separated email allowlist (in addition to Cloudflare Access policy)
+# ALLOWED_EMAILS=you@example.com
