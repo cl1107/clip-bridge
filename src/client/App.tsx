@@ -1,3 +1,5 @@
+import { ClipFilter } from './components/ClipFilter';
+import { Mark, Icon } from './components/Symbols';
 import {
   useCallback,
   useEffect,
@@ -151,6 +153,8 @@ export function App() {
   const [pwError, setPwError] = useState('');
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const detailDialog = useRef<HTMLDialogElement>(null);
+  const accountDialog = useRef<HTMLDialogElement>(null);
   const clearDialogRef = useRef<HTMLDialogElement | null>(null);
   const lightboxDialogRef = useRef<HTMLDialogElement | null>(null);
   const passwordDialogRef = useRef<HTMLDialogElement | null>(null);
@@ -527,6 +531,8 @@ export function App() {
       onVisibilityChange: (visible) => {
         const generation = ++resumeGeneration.current;
         setPrivacyMasked(true);
+        accountDialog.current?.close();
+        passwordDialogRef.current?.close();
         clearDialogRef.current?.close();
         lightboxDialogRef.current?.close();
         if (!visible) return;
@@ -559,7 +565,7 @@ export function App() {
       const now = Date.now();
       setNowTickMs(now);
       pruneLocallyExpired(now + serverOffsetMs);
-    }, 10_000);
+    }, 1_000);
     return () => window.clearInterval(timer);
   }, [authState, pruneLocallyExpired, serverOffsetMs]);
 
@@ -799,6 +805,7 @@ export function App() {
   };
 
   const handleTextareaKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.nativeEvent.isComposing) return;
     if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
       event.preventDefault();
       void handleSend();
@@ -810,15 +817,60 @@ export function App() {
     void loadClips(nextKind, null, 'interactive');
   };
 
-  const handleCopyText = async (text: string) => {
+  const [copied, setCopied] = useState<{ id: string } | null>(null);
+  useEffect(() => {
+    if (!copied) return;
+    const timer = window.setTimeout(() => setCopied(null), 2000);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
+
+  const copyFromList = async (clip: ClipSummary) => {
+    if (clip.kind === 'text' && !clip.textTruncated) {
+      await handleCopyText(clip.textPreview, clip.id);
+      return;
+    }
+    try {
+      // Start the clipboard write during the click, while user activation is still valid.
+      if (!navigator.clipboard?.write || typeof ClipboardItem === 'undefined') {
+        showToast('请打开详情手动复制或下载。');
+        return;
+      }
+      const type = clip.kind === 'image' ? 'image/png' : 'text/plain';
+      const payload = clip.kind === 'image'
+        ? api.fetchClipBlob(clip.id, 'image').then(convertBlobToPngForClipboard)
+        : api.getClipDetail(clip.id).then(({ clip: full }) => {
+            if (full.kind !== 'text') throw new Error();
+            return new Blob([full.text], { type });
+          });
+      // Observe API failures even if clipboard permission is denied first.
+      const guarded = payload.catch((err) => {
+        handleApiFailure(err, '加载内容失败。');
+        throw err;
+      });
+      await Promise.all([
+        guarded,
+        navigator.clipboard.write([new ClipboardItem({ [type]: guarded })]),
+      ]);
+      setCopied({ id: clip.id });
+    } catch (err) {
+      showToast(err instanceof ApiClientError ? err.message : '复制失败，请打开详情手动复制或下载。');
+    }
+  };
+
+  const handleCopyText = async (text: string, id?: string) => {
     try {
       if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
         throw new Error('浏览器未开放剪贴板写入接口');
       }
       await navigator.clipboard.writeText(text);
-      showToast('已复制文本到剪贴板');
+      if (id) setCopied({ id });
+      else showToast('已复制文本到剪贴板');
     } catch (err) {
       const reason = err instanceof Error ? err.message : '浏览器或设备策略限制';
+      if (!selectedClipId) {
+        showToast('复制失败，请打开详情选中文字复制。');
+        return;
+      }
       setDetailFeedback({
         tone: 'warn',
         text: `自动复制失败（${reason}），您可以手动选中下方纯文本内容进行复制。`,
@@ -872,6 +924,7 @@ export function App() {
   };
 
   const handleDeleteClip = async (clipId: string) => {
+    if (!window.confirm('从所有设备的剪贴板中删除这条记录？删除后无法恢复。')) return;
     try {
       const res = await api.deleteClip(clipId);
       setRevision(res.revision);
@@ -958,13 +1011,30 @@ export function App() {
     }
   };
 
+  useEffect(() => {
+    const dialog = detailDialog.current;
+    if (selectedClipId && !privacyMasked && !verifyingResume) {
+      dialog?.showModal();
+    } else {
+      lightboxDialogRef.current?.close();
+      dialog?.close();
+    }
+  }, [selectedClipId, privacyMasked, verifyingResume]);
+
+  function closeDetail() {
+    selectedClipIdRef.current = null;
+    setSelectedClipId(null);
+    setDetailClip(null);
+    revokeDetailImageUrl();
+  }
+
   // Loading / Auth Gates
   if (authState === 'loading') {
     return (
       <main className="gate-screen">
         <section className="gate-card">
           <div className="brand-group">
-            <div className="brand-mark">CB</div>
+            <Mark />
             <div>
               <h1 className="brand-title">Clip Bridge</h1>
               <p className="brand-subtitle">正在校验当前登录会话…</p>
@@ -995,7 +1065,7 @@ export function App() {
       <main className="gate-screen">
         <section className="gate-card" role="alert">
           <div className="brand-group">
-            <div className="brand-mark">CB</div>
+            <Mark />
             <div>
               <h1 className="brand-title">Clip Bridge · 个人双向剪贴板</h1>
               <p className="brand-subtitle">服务暂时不可用或尚未完成安全配置</p>
@@ -1045,26 +1115,30 @@ export function App() {
       {/* Header */}
       <header className="topbar">
         <div className="brand-group">
-          <div className="brand-mark" aria-hidden="true">
-            CB
-          </div>
+          <Mark />
           <div>
             <h1 className="brand-title">Clip Bridge</h1>
-            <p className="brand-subtitle">个人双向剪贴板 · 仅限获准个人设备与低敏数据</p>
+            <p className="brand-subtitle">双向剪贴板</p>
           </div>
         </div>
 
         <div className="account-controls">
-          <div className="account-pill" title="当前登录账号（独立隔离空间）">
-            <span className="account-dot" aria-hidden="true" />
-            <span data-testid="account-email">{session.user.email}</span>
-          </div>
-
+          {session.user.role === 'super_admin' && (
+            <a href="/admin" className="btn btn-sm" data-testid="header-admin-link">管理后台</a>
+          )}
+          <button aria-label={`账号与设备：${session.user.email}`} className="btn account-btn" onClick={() => accountDialog.current?.showModal()}>
+            <Icon name="user" /><span data-testid="account-email">{session.user.email}</span><Icon name="down" />
+          </button>
+        </div>
+      </header>
+      <dialog className="app-dialog" ref={accountDialog} aria-label="账号与设备">
+        <h2>{session.user.email}</h2>
+        <div className="auth-form">
           <label className="device-alias-box">
             <span className="device-alias-label">本机别名</span>
             <input
               type="text"
-              className="device-alias-input"
+              className="form-input"
               value={deviceAlias}
               maxLength={LIMITS.DEVICE_ALIAS_MAX_CHARS}
               onChange={handleDeviceAliasChange}
@@ -1073,16 +1147,11 @@ export function App() {
             />
           </label>
 
-          {session.user.role === 'super_admin' && (
-            <a href="/admin" className="btn btn-sm" data-testid="header-admin-link">
-              管理后台
-            </a>
-          )}
-
           <button
             type="button"
             className="btn btn-sm"
             onClick={() => {
+              accountDialog.current?.close();
               setPwError('');
               passwordDialogRef.current?.showModal();
             }}
@@ -1093,8 +1162,9 @@ export function App() {
           <button type="button" className="btn btn-sm" onClick={() => void handleLogout()}>
             退出登录
           </button>
+          <button className="btn" onClick={() => accountDialog.current?.close()}>关闭</button>
         </div>
-      </header>
+      </dialog>
 
       {/* Site quota / offline banners */}
       {siteStatus?.reason && (
@@ -1115,186 +1185,180 @@ export function App() {
         </div>
       )}
 
-      {/* Unified Composer */}
-      <section
-        className={`composer-card ${dragActive ? 'drag-active' : ''}`}
-        aria-label="发送内容"
-        onDragOver={(e) => {
-          e.preventDefault();
-          setDragActive(true);
-        }}
-        onDragLeave={() => setDragActive(false)}
-        onDrop={handleDrop}
-      >
-        <div className="composer-notice-row">
-          <span className="visibility-tag">该账号下的所有登录设备可见 · 发送前请核对不含敏感凭据</span>
-          <span className={`byte-counter ${textByteCount > LIMITS.TEXT_MAX_BYTES ? 'over' : ''}`}>
-            {formatBytes(textByteCount)} / 64 KiB
+      <div className="page-heading">
+        <h2>我的剪贴板</h2>
+        <div className="sync">
+          <span className={offlineBanner ? 'offline' : ''}>
+            {offlineBanner ? '离线 · 上次同步 ' : '上次同步 '}{lastSyncedAt ? formatTimestamp(lastSyncedAt) : '—'}
+            {siteStatus?.syncMode === 'manual_only'
+              ? '（手动模式）'
+              : siteStatus?.syncMode === 'degraded'
+                ? '（低频同步）'
+                : ''}
           </span>
-        </div>
 
-        {stagedImage ? (
-          <div className="staged-image-card" data-testid="staged-image-card">
-            <img
-              src={stagedImage.previewUrl}
-              alt="待发送图片压缩预览"
-              className="staged-image-thumb"
-            />
-            <div className="staged-image-meta">
-              <div className="staged-meta-lines">
-                <span>
-                  尺寸：<strong>{stagedImage.imageWidth} × {stagedImage.imageHeight}</strong>
-                </span>
-                <span>
-                  压缩后：<strong>{formatBytes(stagedImage.imageBytes)}</strong>（原图{' '}
-                  {formatBytes(stagedImage.originalBytes)}）
-                </span>
-                <span>缩略图：{formatBytes(stagedImage.thumbBytes)}</span>
-                <span>格式：{stagedImage.imageMime.replace('image/', '').toUpperCase()}（已移除 EXIF）</span>
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={loadingList}
+            onClick={() => void loadClips(filterKind, null, 'interactive')}
+          >
+            <Icon name="sync" />{loadingList ? '刷新中…' : '刷新'}
+          </button>
+        </div>
+      </div>
+      <div className="desk">
+        <div className="writer">
+          <section
+            className={`composer-card ${dragActive ? 'drag-active' : ''}`}
+            aria-label="发送内容"
+            onDragOver={(e) => {
+              e.preventDefault();
+              setDragActive(true);
+            }}
+            onDragLeave={() => setDragActive(false)}
+            onDrop={handleDrop}
+          >
+            <span className="shortcut-hint">{/Mac/.test(navigator.platform) ? '⌘' : 'Ctrl'} + Enter</span>
+            <h2 className="compose-title"><Icon name="edit" />发送内容</h2>
+            <div className="composer-notice-row">
+              <span className="visibility-tag"><Icon name="shield" /> 仅同账号可见，请勿发送敏感信息</span>
+              <span className={`byte-counter ${textByteCount > LIMITS.TEXT_MAX_BYTES ? 'over' : ''}`}>
+                {formatBytes(textByteCount)} / 64 KiB
+              </span>
+            </div>
+
+            {stagedImage ? (
+              <div className="staged-image-card" data-testid="staged-image-card">
+                <img
+                  src={stagedImage.previewUrl}
+                  alt="待发送图片压缩预览"
+                  className="staged-image-thumb"
+                />
+                <div className="staged-image-meta">
+                  <div className="staged-meta-lines">
+                    <span>
+                      尺寸：<strong>{stagedImage.imageWidth} × {stagedImage.imageHeight}</strong>
+                    </span>
+                    <span>
+                      压缩后：<strong>{formatBytes(stagedImage.imageBytes)}</strong>（原图{' '}
+                      {formatBytes(stagedImage.originalBytes)}）
+                    </span>
+                    <span>缩略图：{formatBytes(stagedImage.thumbBytes)}</span>
+                    <span>格式：{stagedImage.imageMime.replace('image/', '').toUpperCase()}（已移除 EXIF）</span>
+                  </div>
+                  <div className="staged-warning">
+                    请核对截图内容不含密码、令牌或受控信息；确认后发送，该账号下的所有登录设备可见。
+                  </div>
+                  <div>
+                    <button type="button" className="btn btn-sm" onClick={clearStagedImage}>
+                      取消图片
+                    </button>
+                  </div>
+                </div>
               </div>
-              <div className="staged-warning">
-                请核对截图内容不含密码、令牌或受控信息；确认后发送，该账号下的所有登录设备可见。
+            ) : (
+              <textarea
+                className="composer-textarea"
+                data-testid="composer-textarea"
+                autoFocus={window.matchMedia('(pointer: fine)').matches}
+                aria-label="发送内容"
+                placeholder="粘贴文本、代码或截图，也可以拖入图片…"
+                value={draftText}
+                onChange={(e) => {
+                  setDraftText(e.target.value);
+                  setDraftIdempotencyKey(generateIdempotencyKey());
+                  if (composerFeedback) setComposerFeedback(null);
+                }}
+                onPaste={handlePasteInTextarea}
+                onKeyDown={handleTextareaKeyDown}
+                disabled={sending || imageProcessing}
+              />
+            )}
+
+            {suspectedSecrets.length > 0 && !stagedImage && (
+              <div className="banner banner-danger" role="alert" data-testid="secret-block-alert">
+                <span>
+                  本地安全拦截：检测到疑似凭据（{suspectedSecrets.map((s) => s.label).join('、')}
+                  ），已阻止发送。
+                </span>
               </div>
-              <div style={{ display: 'flex', gap: 8 }}>
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
-                  disabled={sending || (siteStatus ? !siteStatus.writesAllowed : false)}
-                  onClick={() => void handleSend()}
+            )}
+
+            {composerFeedback && (
+              <div className={`banner banner-${composerFeedback.tone}`} role="alert">
+                <span>{composerFeedback.text}</span>
+              </div>
+            )}
+
+          </section>
+          <div className="composer-actions">
+            <div className="composer-left-tools">
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={sending || imageProcessing}
+                onClick={() => void handleManualPasteButton()}
+              >
+                <Icon name="paste" />粘贴
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={sending || imageProcessing}
+                onClick={() => fileInputRef.current?.click()}
+              >
+                <Icon name="image" />{imageProcessing ? '处理中' : '图片'}
+              </button>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp"
+                className="hidden-file-input"
+                onChange={handleFileInputChange}
+              />
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5 }}>
+                <Icon name="time" />
+                <select
+                  className="ttl-select"
+                  aria-label="内容留存时长"
+                  value={ttlSeconds}
+                  onChange={(e) => setTtlSeconds(Number(e.target.value) as AllowedTtlSeconds)}
                 >
-                  {sending ? '正在加密发送…' : '确认发送图片'}
-                </button>
-                <button type="button" className="btn btn-sm" onClick={clearStagedImage}>
-                  取消图片
-                </button>
-              </div>
+                  {(session.limits.allowedTtls.length > 0
+                    ? session.limits.allowedTtls
+                    : ALLOWED_TTL_SECONDS
+                  ).map((sec) => (
+                    <option key={sec} value={sec}>
+                      {formatTtlOption(sec)}
+                      后过期
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+
+            <div className="composer-right-tools">
+
+              <button
+                type="button"
+                className="btn btn-primary"
+                data-testid="send-button"
+                disabled={
+                  sending ||
+                  imageProcessing ||
+                  (siteStatus ? !siteStatus.writesAllowed : false) ||
+                  (!stagedImage &&
+                    (draftText.trim().length === 0 ||
+                      textByteCount > LIMITS.TEXT_MAX_BYTES ||
+                      suspectedSecrets.length > 0))
+                }
+                onClick={() => void handleSend()}
+              >
+                <Icon name="send" />{sending ? '发送中…' : stagedImage ? '确认发送图片' : '发送'}
+              </button>
             </div>
           </div>
-        ) : (
-          <textarea
-            className="composer-textarea"
-            data-testid="composer-textarea"
-            placeholder="输入文本、代码，或直接粘贴截图 / 拖放 PNG、JPEG、WebP 图片到这里…"
-            value={draftText}
-            onChange={(e) => {
-              setDraftText(e.target.value);
-              setDraftIdempotencyKey(generateIdempotencyKey());
-              if (composerFeedback) setComposerFeedback(null);
-            }}
-            onPaste={handlePasteInTextarea}
-            onKeyDown={handleTextareaKeyDown}
-            disabled={sending || imageProcessing}
-          />
-        )}
-
-        {suspectedSecrets.length > 0 && !stagedImage && (
-          <div className="banner banner-danger" role="alert" data-testid="secret-block-alert">
-            <span>
-              本地安全拦截：检测到疑似凭据（{suspectedSecrets.map((s) => s.label).join('、')}
-              ），已阻止发送。
-            </span>
-          </div>
-        )}
-
-        {composerFeedback && (
-          <div className={`banner banner-${composerFeedback.tone}`} role="alert">
-            <span>{composerFeedback.text}</span>
-          </div>
-        )}
-
-        <div className="composer-actions">
-          <div className="composer-left-tools">
-            <button
-              type="button"
-              className="btn btn-sm"
-              disabled={sending || imageProcessing}
-              onClick={() => void handleManualPasteButton()}
-            >
-              粘贴
-            </button>
-            <button
-              type="button"
-              className="btn btn-sm"
-              disabled={sending || imageProcessing}
-              onClick={() => fileInputRef.current?.click()}
-            >
-              {imageProcessing ? '正在压缩图片…' : '选图片'}
-            </button>
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="image/png,image/jpeg,image/webp"
-              className="hidden-file-input"
-              onChange={handleFileInputChange}
-            />
-            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5 }}>
-              <span style={{ color: 'var(--ink-muted)' }}>留存</span>
-              <select
-                className="ttl-select"
-                aria-label="内容留存时长"
-                value={ttlSeconds}
-                onChange={(e) => setTtlSeconds(Number(e.target.value) as AllowedTtlSeconds)}
-              >
-                {(session.limits.allowedTtls.length > 0
-                  ? session.limits.allowedTtls
-                  : ALLOWED_TTL_SECONDS
-                ).map((sec) => (
-                  <option key={sec} value={sec}>
-                    {formatTtlOption(sec)}
-                    {sec === session.user.defaultTtlSeconds ? '（默认）' : ''}
-                  </option>
-                ))}
-              </select>
-            </label>
-          </div>
-
-          <div className="composer-right-tools">
-            <span className="shortcut-hint">Ctrl/Cmd + Enter 发送</span>
-            <button
-              type="button"
-              className="btn btn-primary"
-              data-testid="send-button"
-              disabled={
-                sending ||
-                imageProcessing ||
-                (siteStatus ? !siteStatus.writesAllowed : false) ||
-                (!stagedImage &&
-                  (draftText.trim().length === 0 ||
-                    textByteCount > LIMITS.TEXT_MAX_BYTES ||
-                    suspectedSecrets.length > 0))
-              }
-              onClick={() => void handleSend()}
-            >
-              {sending ? '发送中…' : stagedImage ? '发送图片' : '发送'}
-            </button>
-          </div>
-        </div>
-      </section>
-
-      {/* Toolbar: Filter + Sync + Usage + Clear All */}
-      <section className="toolbar-bar" aria-label="记录筛选与同步状态">
-        <div className="filter-tabs" role="tablist" aria-label="类型筛选">
-          {(
-            [
-              ['all', '全部'],
-              ['text', '文本'],
-              ['image', '图片'],
-            ] as const
-          ).map(([kind, label]) => (
-            <button
-              key={kind}
-              type="button"
-              role="tab"
-              aria-selected={filterKind === kind}
-              className={`filter-tab ${filterKind === kind ? 'active' : ''}`}
-              onClick={() => handleFilterChange(kind)}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-
-        <div className="status-cluster">
           {usage && (
             <div className="quota-meter" data-testid="usage-meter">
               <span>
@@ -1310,285 +1374,220 @@ export function App() {
             </div>
           )}
 
-          <span>
-            最近同步：{lastSyncedAt ? formatTimestamp(lastSyncedAt) : '—'}
-            {siteStatus?.syncMode === 'manual_only'
-              ? '（手动模式）'
-              : siteStatus?.syncMode === 'degraded'
-                ? '（低频同步）'
-                : ''}
-          </span>
-
-          <button
-            type="button"
-            className="btn btn-sm"
-            disabled={loadingList}
-            onClick={() => void loadClips(filterKind, null, 'interactive')}
-          >
-            {loadingList ? '刷新中…' : '刷新'}
-          </button>
-
-          <button
-            type="button"
-            className="btn btn-danger btn-sm"
-            disabled={items.length === 0}
-            onClick={() => clearDialogRef.current?.showModal()}
-          >
-            清空全部
-          </button>
         </div>
-      </section>
+        <div className="history">
+          {copied && <span role="status" className="sr-only">已复制到剪贴板</span>}
+          {toast && !selectedClipId && (
+            <div className="toast-pill" role="status" aria-live="polite" data-testid="toast">{toast}</div>
+          )}
 
-      {/* Main Two-Column Stream & Detail */}
-      <main className="workspace-grid">
-        <section className="feed-column" aria-label="剪贴板记录列表" data-testid="clip-feed">
-          {items.length === 0 && !loadingList ? (
-            <div className="empty-feed-card">
-              <p style={{ margin: '0 0 6px', fontWeight: 600, color: 'var(--ink-secondary)' }}>
-                当前筛选下暂无记录
-              </p>
-              <p style={{ margin: 0, fontSize: 12.5 }}>
-                在顶部输入框发送一段文本、代码或截图，您登录同一账号的其他设备即可立即看到。
-              </p>
+          <section className="toolbar-bar" aria-label="记录筛选与同步状态">
+            <h2 className="recent">最近记录</h2>
+            <ClipFilter value={filterKind} onChange={handleFilterChange} />
+            <div className="status-cluster">
+              <button
+                type="button"
+                className="btn btn-danger btn-sm"
+                disabled={items.length === 0}
+                onClick={() => clearDialogRef.current?.showModal()}
+              >
+                <Icon name="trash" />清空全部
+              </button>
             </div>
-          ) : (
-            items.map((clip) => {
-              const isLocal = clip.deviceAlias === normalizedOwnAlias;
-              const isSelected = clip.id === selectedClipId;
-              return (
-                <article
-                  key={clip.id}
-                  className={`clip-card ${isSelected ? 'selected' : ''}`}
-                  data-testid={`clip-item-${clip.id}`}
-                  onClick={() => void openClipDetail(clip)}
-                >
-                  <div className="clip-card-header">
-                    <div className="clip-badges">
-                      <span className={`badge ${isLocal ? 'badge-local' : 'badge-remote'}`}>
-                        {isLocal ? '本机' : clip.deviceAlias}
-                      </span>
-                      <span className="badge badge-kind">
-                        {clip.kind === 'text' ? '文本' : '图片'}
-                      </span>
-                    </div>
-                    <span className="clip-time">{formatTimestamp(clip.createdAt)}</span>
-                  </div>
+          </section>
 
-                  {clip.kind === 'text' ? (
-                    <pre className="clip-text-preview">
-                      {privacyMasked ? '••••••••（页面隐藏已遮蔽）' : clip.textPreview}
-                      {!privacyMasked && clip.textTruncated ? '\n…（点击查看完整内容）' : ''}
-                    </pre>
-                  ) : (
-                    <div className="clip-thumb-row">
-                      <LazyThumb
-                        clipId={clip.id}
-                        width={clip.imageWidth}
-                        height={clip.imageHeight}
-                        masked={privacyMasked}
-                        cachedUrl={thumbUrls[clip.id]}
-                        onRequestThumb={requestThumbnail}
-                      />
-                      <div className="clip-img-meta">
-                        <strong>
-                          {clip.imageWidth} × {clip.imageHeight} px
-                        </strong>
-                        <span>
-                          主图 {formatBytes(clip.imageBytes)} ·{' '}
-                          {clip.mimeType.replace('image/', '').toUpperCase()}
+          <main className="workspace-grid">
+            <section className="feed-column" aria-label="剪贴板记录列表" data-testid="clip-feed">
+              {items.length === 0 && loadingList && <p className="empty-feed-card" role="status">正在同步记录…</p>}
+              {items.length === 0 && !loadingList ? (
+                <div className="empty-feed-card">
+                  <Icon name="layers" />
+                  <h3>当前筛选下暂无记录</h3>
+                  <p>{filterKind === 'all' ? '粘贴并发送内容，即可在其他设备上查看。' : '试试切换到「全部」查看其他记录。'}</p>
+                </div>
+              ) : (
+                items.map((clip) => {
+                  const isLocal = clip.deviceAlias === normalizedOwnAlias;
+                  const kind = clip.kind === 'image' ? 'image'
+                    : /^https?:\/\/\S+$/i.test(clip.textPreview.trim()) ? 'link'
+                    : /^(?:select\b|const |let |var |function |import |from |def |class |[\[{<])|=>|[;{}]\s*$/im.test(clip.textPreview.trim()) ? 'code'
+                    : 'text';
+                  const isCopied = copied?.id === clip.id;
+                  const isSelected = clip.id === selectedClipId;
+                  return (
+                    <article
+                      key={clip.id}
+                      className={`clip-card ${isSelected ? 'selected' : ''}`}
+                      data-testid={`clip-item-${clip.id}`}
+                    >
+                      <div className={`clip-type ${kind}`}>
+                        {clip.kind === 'image' ? (
+                          <LazyThumb clipId={clip.id} width={clip.imageWidth} height={clip.imageHeight}
+                            masked={privacyMasked} cachedUrl={thumbUrls[clip.id]} onRequestThumb={requestThumbnail} />
+                        ) : <Icon name={kind} />}
+                      </div>
+                      <button className="clip-open" onClick={() => void openClipDetail(clip)}>
+                        <span className={kind === 'code' ? 'clip-text-preview multiline' : 'clip-text-preview'}>
+                          {privacyMasked ? '已遮蔽' : clip.kind === 'text'
+                            ? clip.textPreview + (clip.textTruncated ? '…' : '')
+                            : `${clip.mimeType.slice(6).toUpperCase()} 图片 · ${clip.imageWidth} × ${clip.imageHeight} px`}
                         </span>
-                        <span style={{ color: 'var(--ink-muted)' }}>点击缩略图加载大图</span>
+                        <span className="clip-meta">
+                          <span>{isLocal ? '本机' : clip.deviceAlias}</span>
+                          <span>{formatTimestamp(clip.createdAt)}</span>
+                          <span className="size">{formatBytes(clip.payloadBytes)}</span>
+                          <span className={clip.expiresAt - effectiveServerNow < 600000 ? 'urgent' : ''}>
+                            <Icon name="time" />{formatRemainingTtl(clip.expiresAt, effectiveServerNow)}
+                          </span>
+                        </span>
+                      </button>
+                      <button className={`btn quick-copy ${isCopied ? 'copied' : ''}`} aria-label={clip.kind === 'text' ? '复制文本' : '复制图片'}
+                        onClick={() => void copyFromList(clip)}>
+                        <Icon name={isCopied ? 'check' : 'copy'} /><span>{isCopied ? '已复制' : '复制'}</span>
+                      </button>
+                      <Icon name="next" />
+                    </article>
+                  );
+                })
+              )}
+
+              {nextCursor && (
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={loadingMore}
+                  onClick={() => void loadClips(filterKind, nextCursor, 'interactive')}
+                >
+                  {loadingMore ? '正在加载更多…' : '加载更多记录'}
+                </button>
+              )}
+            </section>
+
+            <dialog className="app-dialog detail-panel" ref={detailDialog}
+              aria-label="记录详情" data-testid="detail-panel"
+              onCancel={closeDetail}>
+              <button className="btn mobile-back-btn" onClick={closeDetail}>
+                返回列表
+              </button>
+              {loadingDetail ? (
+                <p>正在加载详情…</p>
+              ) : !detailClip ? (
+                <div className="detail-empty">{detailFeedback?.text ?? '记录不存在或已过期。'}</div>
+              ) : (
+                <>
+                  <div className="detail-header">
+                    <div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <span
+                          className={`badge ${
+                            detailClip.deviceAlias === normalizedOwnAlias
+                              ? 'badge-local'
+                              : 'badge-remote'
+                          }`}
+                        >
+                          {detailClip.deviceAlias === normalizedOwnAlias
+                            ? `本机（${detailClip.deviceAlias}）`
+                            : `来自 ${detailClip.deviceAlias}`}
+                        </span>
+                        <span className="badge badge-kind">
+                          {detailClip.kind === 'text' ? '纯文本' : '静态图片'}
+                        </span>
+                      </div>
+                      <div className="detail-meta-row">
+                        <span>发送于 {formatTimestamp(detailClip.createdAt)}</span>
+                        <span>{formatRemainingTtl(detailClip.expiresAt, effectiveServerNow)}</span>
+                        <span>总计 {formatBytes(detailClip.payloadBytes)}</span>
+                        {detailClip.kind === 'image' && (
+                          <span>
+                            {detailClip.imageWidth} × {detailClip.imageHeight} px
+                          </span>
+                        )}
                       </div>
                     </div>
-                  )}
 
-                  <div className="clip-card-footer">
-                    <span>
-                      {formatRemainingTtl(clip.expiresAt, effectiveServerNow)} ·{' '}
-                      {formatBytes(clip.payloadBytes)}
-                    </span>
-                    <div
-                      className="clip-card-actions"
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      {clip.kind === 'text' && !clip.textTruncated && (
+                    <div className="detail-actions">
+                      {detailClip.kind === 'text' ? (
                         <button
                           type="button"
-                          className="btn btn-ghost btn-sm"
-                          onClick={() => void handleCopyText(clip.textPreview)}
+                          className="btn btn-primary btn-sm"
+                          onClick={() => void handleCopyText(detailClip.text)}
                         >
-                          复制
+                          一键复制
                         </button>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            disabled={!detailImageUrl}
+                            onClick={() => lightboxDialogRef.current?.showModal()}
+                          >
+                            放大查看
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            disabled={!detailImageBlob}
+                            onClick={() => void handleCopyImage()}
+                          >
+                            复制图片
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            disabled={!detailImageUrl}
+                            onClick={handleDownloadImage}
+                          >
+                            下载图片
+                          </button>
+                        </>
                       )}
                       <button
                         type="button"
-                        className="btn btn-ghost btn-sm"
-                        style={{ color: 'var(--danger-ink)' }}
-                        onClick={() => void handleDeleteClip(clip.id)}
+                        className="btn btn-danger btn-sm"
+                        onClick={() => void handleDeleteClip(detailClip.id)}
                       >
                         删除
                       </button>
                     </div>
                   </div>
-                </article>
-              );
-            })
-          )}
 
-          {nextCursor && (
-            <button
-              type="button"
-              className="btn"
-              disabled={loadingMore}
-              onClick={() => void loadClips(filterKind, nextCursor, 'interactive')}
-            >
-              {loadingMore ? '正在加载更多…' : '加载更多记录'}
-            </button>
-          )}
-        </section>
+                  {detailFeedback && (
+                    <div className={`banner banner-${detailFeedback.tone}`} role="alert">
+                      <span>{detailFeedback.text}</span>
+                    </div>
+                  )}
 
-        {/* Right Detail Panel (Sticky on Desktop, Modal Sheet on Mobile) */}
-        <aside
-          className={`detail-panel ${selectedClipId ? 'mobile-open' : ''}`}
-          aria-label="记录详情"
-          data-testid="detail-panel"
-        >
-          {!selectedClipId ? (
-            <div className="detail-empty">
-              <p style={{ margin: '0 0 6px', fontWeight: 600, color: 'var(--ink-secondary)' }}>
-                选择一条记录查看详情
-              </p>
-              <p style={{ margin: 0, fontSize: 12.5 }}>
-                已读记录不会自动销毁，可反复查看、复制或手动删除。点击图片缩略图后按需加载大图。
-              </p>
-            </div>
-          ) : loadingDetail ? (
-            <div className="detail-empty">正在解密加载详情…</div>
-          ) : !detailClip ? (
-            <div className="detail-empty">记录不存在或已过期。</div>
-          ) : (
-            <>
-              <div className="detail-header">
-                <div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <button
-                      type="button"
-                      className="btn btn-sm mobile-back-btn"
-                      onClick={() => {
-                        setSelectedClipId(null);
-                        setDetailClip(null);
-                        revokeDetailImageUrl();
-                      }}
-                    >
-                      返回列表
-                    </button>
-                    <span
-                      className={`badge ${
-                        detailClip.deviceAlias === normalizedOwnAlias
-                          ? 'badge-local'
-                          : 'badge-remote'
-                      }`}
-                    >
-                      {detailClip.deviceAlias === normalizedOwnAlias
-                        ? `本机（${detailClip.deviceAlias}）`
-                        : `来自 ${detailClip.deviceAlias}`}
-                    </span>
-                    <span className="badge badge-kind">
-                      {detailClip.kind === 'text' ? '纯文本' : '静态图片'}
-                    </span>
-                  </div>
-                  <div className="detail-meta-row">
-                    <span>发送于 {formatTimestamp(detailClip.createdAt)}</span>
-                    <span>{formatRemainingTtl(detailClip.expiresAt, effectiveServerNow)}</span>
-                    <span>总计 {formatBytes(detailClip.payloadBytes)}</span>
-                    {detailClip.kind === 'image' && (
-                      <span>
-                        {detailClip.imageWidth} × {detailClip.imageHeight} px
-                      </span>
-                    )}
-                  </div>
-                </div>
-
-                <div className="detail-actions">
                   {detailClip.kind === 'text' ? (
-                    <button
-                      type="button"
-                      className="btn btn-primary btn-sm"
-                      onClick={() => void handleCopyText(detailClip.text)}
-                    >
-                      一键复制
-                    </button>
+                    <pre className="detail-text-body" data-testid="detail-text-body">
+                      {privacyMasked ? '••••••••（页面隐藏已遮蔽）' : detailClip.text}
+                    </pre>
                   ) : (
-                    <>
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        disabled={!detailImageUrl}
-                        onClick={() => lightboxDialogRef.current?.showModal()}
-                      >
-                        放大查看
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-primary btn-sm"
-                        disabled={!detailImageBlob}
-                        onClick={() => void handleCopyImage()}
-                      >
-                        复制图片
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        disabled={!detailImageUrl}
-                        onClick={handleDownloadImage}
-                      >
-                        下载图片
-                      </button>
-                    </>
+                    <div className="detail-image-stage">
+                      {privacyMasked ? (
+                        <span style={{ color: 'var(--ink-muted)' }}>页面隐藏，预览已遮蔽</span>
+                      ) : loadingDetailImage ? (
+                        <span style={{ color: 'var(--ink-muted)' }}>正在解密加载大图…</span>
+                      ) : detailImageUrl ? (
+                        <img
+                          src={detailImageUrl}
+                          alt={`图片详情 ${detailClip.imageWidth}×${detailClip.imageHeight}`}
+                          className="detail-image-full"
+                          data-testid="detail-image-full"
+                          onClick={() => lightboxDialogRef.current?.showModal()}
+                        />
+                      ) : (
+                        <span style={{ color: 'var(--ink-muted)' }}>图片暂不可用</span>
+                      )}
+                    </div>
                   )}
-                  <button
-                    type="button"
-                    className="btn btn-danger btn-sm"
-                    onClick={() => void handleDeleteClip(detailClip.id)}
-                  >
-                    删除
-                  </button>
-                </div>
-              </div>
-
-              {detailFeedback && (
-                <div className={`banner banner-${detailFeedback.tone}`} role="alert">
-                  <span>{detailFeedback.text}</span>
-                </div>
+                </>
               )}
-
-              {detailClip.kind === 'text' ? (
-                <pre className="detail-text-body" data-testid="detail-text-body">
-                  {privacyMasked ? '••••••••（页面隐藏已遮蔽）' : detailClip.text}
-                </pre>
-              ) : (
-                <div className="detail-image-stage">
-                  {privacyMasked ? (
-                    <span style={{ color: 'var(--ink-muted)' }}>页面隐藏，预览已遮蔽</span>
-                  ) : loadingDetailImage ? (
-                    <span style={{ color: 'var(--ink-muted)' }}>正在解密加载大图…</span>
-                  ) : detailImageUrl ? (
-                    <img
-                      src={detailImageUrl}
-                      alt={`图片详情 ${detailClip.imageWidth}×${detailClip.imageHeight}`}
-                      className="detail-image-full"
-                      data-testid="detail-image-full"
-                      onClick={() => lightboxDialogRef.current?.showModal()}
-                    />
-                  ) : (
-                    <span style={{ color: 'var(--ink-muted)' }}>图片暂不可用</span>
-                  )}
-                </div>
-              )}
-            </>
-          )}
-        </aside>
-      </main>
+              {toast && <div className="banner banner-info" role="status">{toast}</div>}
+            </dialog>
+          </main>
+        </div>
+      </div>
 
       {/* Privacy veil when page is hidden / re-verifying session */}
       {(privacyMasked || verifyingResume) && (
@@ -1723,11 +1722,6 @@ export function App() {
         {detailImageUrl && <img src={detailImageUrl} alt="放大预览" className="lightbox-img" />}
       </dialog>
 
-      {toast && (
-        <div className="toast-pill" role="status" aria-live="polite" data-testid="toast">
-          {toast}
-        </div>
-      )}
     </div>
   );
 }

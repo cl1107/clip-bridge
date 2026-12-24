@@ -336,16 +336,19 @@ async function main() {
     assert((await adminPage.textContent('[data-testid="admin-email"]')) === superAdminEmail, 'Admin email displayed');
 
     // Set super admin personal password & sign in to personal space
+    await adminPage.getByRole('button', { name: '设置管理员密码' }).click();
     await adminPage.fill('[data-testid="admin-recovery-password"]', 'OwnerStrong!2026');
     await adminPage.click('[data-testid="admin-recovery-submit"]');
     await adminPage.waitForSelector('[data-testid="admin-feedback"]');
 
     // Create ordinary users Alice & Bob
+    await adminPage.getByRole('button', { name: '添加用户' }).click();
     await adminPage.fill('[data-testid="create-user-email"]', 'alice@example.com');
     await adminPage.fill('[data-testid="create-user-password"]', 'AliceTemp!2026Init');
     await adminPage.click('[data-testid="create-user-submit"]');
     await adminPage.waitForSelector('[data-testid="admin-user-row-alice@example.com"]');
 
+    await adminPage.getByRole('button', { name: '添加用户' }).click();
     await adminPage.fill('[data-testid="create-user-email"]', 'bob@example.com');
     await adminPage.fill('[data-testid="create-user-password"]', 'BobTemp!2026Init');
     await adminPage.click('[data-testid="create-user-submit"]');
@@ -409,6 +412,57 @@ async function main() {
       ),
     );
     assert(aliceClipIds.length === 2, `Expected 2 Alice clips, got ${aliceClipIds.length}`);
+
+    // Drag the selector, then switch with the keyboard and restore the full feed.
+    const filters = pageA1.getByRole('radiogroup', { name: '类型筛选' });
+    const bounds = await filters.boundingBox();
+    const midY = bounds.y + bounds.height / 2;
+    await pageA1.mouse.move(bounds.x + bounds.width / 6, midY);
+    await pageA1.mouse.down();
+    await pageA1.mouse.move(bounds.x + bounds.width * 5 / 6, midY, { steps: 8 });
+    await pageA1.mouse.up();
+    await pageA1.waitForSelector('article:has-text("SELECT id, name")', { state: 'hidden' });
+    assert(await filters.getByRole('radio', { name: '图片' }).isChecked(), 'Drag selects images');
+    await pageA1.keyboard.press('ArrowLeft');
+    await pageA1.waitForSelector('article:has-text("SELECT id, name")');
+    assert(await filters.getByRole('radio', { name: '文本' }).isChecked(), 'Arrow selects text');
+    await pageA1.keyboard.press('Home');
+    await pageA1.waitForSelector('article:has-text("64 × 48 px")');
+
+    // Inspect the browser-generated clipboard payloads without touching the host clipboard.
+    await pageA1.evaluate(() => {
+      Object.defineProperty(navigator, 'clipboard', {
+        value: {
+          writeText: async (text) => { window.copiedText = text; },
+          write: async ([item]) => {
+            const blob = await item.getType(item.types[0]);
+            if (blob.type === 'image/png') window.copiedPngBytes = blob.size;
+            else window.copiedText = await blob.text();
+          },
+        },
+      });
+    });
+    await pageA1.getByRole('button', { name: '复制文本' }).click();
+    assert(await pageA1.evaluate((text) => window.copiedText === text, sqlText), 'Copy preserves SQL');
+    await pageA1.getByRole('button', { name: '复制图片' }).click();
+    await pageA1.waitForFunction(() => window.copiedPngBytes > 0);
+    await pageA1.waitForSelector('.quick-copy.copied:has-text("已复制")');
+    const longCode = 'const example = "' + '示例'.repeat(1000) + '";';
+    await pageA1.fill('textarea', longCode);
+    await pageA1.press('textarea', 'Control+Enter');
+    const longRow = pageA1.locator('article').filter({ hasText: 'const example' });
+    await longRow.locator('.quick-copy').click();
+    await pageA1.waitForFunction((text) => window.copiedText === text, longCode);
+    await pageA1.setViewportSize({ width: 320, height: 640 });
+    await longRow.locator('.clip-open').press('Enter');
+    await pageA1.waitForSelector('dialog.detail-panel[open] .detail-text-body');
+    assert(await pageA1.evaluate(() => document.documentElement.scrollWidth <= 320 &&
+      document.querySelector('.detail-text-body').scrollWidth <= 320), 'Long code fits a narrow screen');
+    pageA1.once('dialog', (dialog) => dialog.dismiss());
+    await pageA1.getByRole('button', { name: '删除', exact: true }).click();
+    await pageA1.keyboard.press('Escape');
+    assert(await longRow.isVisible(), 'Cancel deletion keeps the clip');
+    await pageA1.setViewportSize({ width: 1280, height: 800 });
 
     // Multi-tab check: open second tab in ctxA1 and verify logout broadcasts cleanly
     const pageA1Tab2 = await ctxA1.newPage();
@@ -504,6 +558,7 @@ async function main() {
     assert(!storageCheck.local.includes('demo_metrics'), 'No clip content in localStorage');
     assert(!storageCheck.session.includes('demo_metrics'), 'No clip content in sessionStorage');
 
+    await pageA1.click('.account-btn');
     await pageA1.click('button:has-text("退出登录")');
     await pageA1.waitForSelector('[data-testid="login-submit"]');
     await pageA1Tab2.waitForSelector('[data-testid="login-submit"]');

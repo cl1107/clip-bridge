@@ -1,3 +1,4 @@
+import { Mark, Icon } from './Symbols';
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   ALLOWED_TTL_SECONDS,
@@ -69,6 +70,8 @@ export function AdminConsole() {
   const [sessionsList, setSessionsList] = useState<readonly AdminUserSessionItem[]>([]);
   const [loadingSessions, setLoadingSessions] = useState(false);
 
+  const createDialog = useRef<HTMLDialogElement>(null);
+  const recoveryDialog = useRef<HTMLDialogElement>(null);
   const editDialogRef = useRef<HTMLDialogElement | null>(null);
   const resetDialogRef = useRef<HTMLDialogElement | null>(null);
   const sessionsDialogRef = useRef<HTMLDialogElement | null>(null);
@@ -110,6 +113,7 @@ export function AdminConsole() {
         deviceAlias: adminDeviceAlias.trim() || '管理员设备',
         signInToPersonalSpace: signInAfterRecovery,
       });
+      recoveryDialog.current?.close();
       setAdminNewPw('');
       await loadAll();
       setFeedback({
@@ -146,6 +150,7 @@ export function AdminConsole() {
         tone: 'info',
         text: `已创建账号 ${created.user.email}（首次登录必须修改临时密码）。请通过安全渠道交付临时密码，后台不再明文保存。`,
       });
+      createDialog.current?.close();
       setNewEmail('');
       setNewTempPw('');
       await loadAll();
@@ -161,6 +166,7 @@ export function AdminConsole() {
 
   const handleToggleUserStatus = async (user: AdminUserSummary) => {
     if (busy || user.role === 'super_admin') return;
+    if (user.status === 'active' && !window.confirm(`禁用 ${user.email} 并撤销所有登录会话？`)) return;
     setBusy(true);
     setFeedback(null);
     try {
@@ -179,6 +185,7 @@ export function AdminConsole() {
   };
 
   const openEditQuota = (user: AdminUserSummary) => {
+    setFeedback(null);
     setEditingUser(user);
     setEditMaxItems(user.maxItems);
     setEditMaxMiB(Math.max(1, Math.round(user.maxBytes / (1024 * 1024))));
@@ -213,6 +220,7 @@ export function AdminConsole() {
   };
 
   const openResetPassword = (user: AdminUserSummary) => {
+    setFeedback(null);
     setResetTarget(user);
     setResetTempPw(generateStrongTempPassword());
     resetDialogRef.current?.showModal();
@@ -245,6 +253,7 @@ export function AdminConsole() {
   };
 
   const openSessionsModal = async (user: AdminUserSummary) => {
+    setFeedback(null);
     setSessionsTarget(user);
     setSessionsList([]);
     setLoadingSessions(true);
@@ -263,7 +272,7 @@ export function AdminConsole() {
   };
 
   const handleRevokeOneSession = async (sessionId: string) => {
-    if (!sessionsTarget || busy) return;
+    if (!sessionsTarget || busy || !window.confirm('确认让这台设备下线？')) return;
     setBusy(true);
     try {
       await api.revokeUserSession(sessionsTarget.id, sessionId);
@@ -279,7 +288,7 @@ export function AdminConsole() {
   };
 
   const handleRevokeAllSessions = async (userId: string) => {
-    if (busy) return;
+    if (busy || !window.confirm(`让 ${sessionsTarget?.email} 的所有设备下线？`)) return;
     setBusy(true);
     try {
       const res = await api.revokeAllUserSessions(userId);
@@ -327,34 +336,35 @@ export function AdminConsole() {
     );
   }
 
+  const dialogError = feedback?.tone === 'danger' && (
+    <div role="alert" className="banner banner-danger">{feedback.text}</div>
+  );
+
   return (
-    <div className="app-shell">
+    <div className="app-shell admin">
       <header className="topbar">
         <div className="brand-group">
-          <div className="brand-mark" aria-hidden="true">
-            AD
-          </div>
+          <Mark />
           <div>
-            <h1 className="brand-title">Clip Bridge · 超级管理员后台</h1>
-            <p className="brand-subtitle">
-              受 Cloudflare Access 邮箱验证码保护 · 不提供查看他人剪贴板内容的接口
-            </p>
+            <h1 className="brand-title">Clip Bridge</h1>
+            <p className="brand-subtitle">管理员后台</p>
           </div>
         </div>
 
         <div className="account-controls">
           <div className="account-pill">
-            <span className="account-dot" aria-hidden="true" />
+            <Icon name="shield" />
             <span data-testid="admin-email">{adminSession.admin.email}</span>
           </div>
           <a href="/" className="btn btn-sm">
-            进入个人空间
+            个人空间 <Icon name="arrow" />
           </a>
-          <button type="button" className="btn btn-sm" onClick={() => void loadAll()}>
-            刷新数据
-          </button>
         </div>
       </header>
+      <div className="page-heading">
+        <h2>全站概览</h2>
+        <button className="btn" onClick={() => void loadAll()}><Icon name="sync" />刷新数据</button>
+      </div>
 
       {feedback && (
         <div className={`banner banner-${feedback.tone}`} role="status" data-testid="admin-feedback">
@@ -365,7 +375,7 @@ export function AdminConsole() {
       {/* Site-wide Usage Metrics */}
       <section className="admin-stats-grid" aria-label="全站统计">
         <div className="stat-card">
-          <span className="stat-label">用户总数</span>
+          <span className="stat-label"><Icon name="user" />用户总数</span>
           <strong className="stat-value" data-testid="stat-total-users">
             {overview.site.totalUsers}
           </strong>
@@ -374,35 +384,34 @@ export function AdminConsole() {
           </span>
         </div>
         <div className="stat-card">
-          <span className="stat-label">全站在线设备</span>
+          <span className="stat-label"><Icon name="device" />活跃会话</span>
           <strong className="stat-value">{overview.site.totalActiveSessions}</strong>
-          <span className="stat-sub">7 天空闲 / 最长 30 天</span>
+          <span className="stat-sub">闲置 7 天过期 · 最长 30 天</span>
         </div>
         <div className="stat-card">
-          <span className="stat-label">全站有效载荷</span>
+          <span className="stat-label"><Icon name="layers" />剪贴板用量</span>
           <strong className="stat-value">{formatBytes(overview.site.totalPayloadBytes)}</strong>
           <span className="stat-sub">
             上限 {formatBytes(overview.site.siteMaxPayloadBytes)} · {overview.site.totalItems} 条记录
           </span>
         </div>
         <div className="stat-card">
-          <span className="stat-label">单库估算体积</span>
+          <span className="stat-label"><Icon name="shield" />数据库估算体积</span>
           <strong className="stat-value">{formatBytes(overview.site.dbBytes)}</strong>
           <span className="stat-sub">
-            350 MB 预警 / 400 MB 停写 ·{' '}
+            350 MB 预警 · 400 MB 停写 ·{' '}
             {overview.site.siteStatus.writesAllowed ? '正常可写' : '已停写保护'}
           </span>
         </div>
       </section>
 
-      {/* Admin Recovery & Create User two-column panel */}
-      <section className="admin-forms-grid">
-        {/* Super Admin Self-Password Bootstrap & Recovery */}
-        <article className="admin-panel">
-          <h2 className="panel-title">超级管理员密码引导与恢复</h2>
+      <dialog className="app-dialog" ref={recoveryDialog} aria-label="管理员密码"
+        onClose={() => setAdminNewPw('')}>
+          <h2>管理员密码</h2>
+          {dialogError}
           <p className="panel-desc">
             {adminSession.admin.hasPassword
-              ? '您已设置个人空间密码。若忘记密码或需轮换，可随时在此通过 Access 身份重置，您的历史剪贴板记录将完整保留。'
+              ? '重置个人空间密码会撤销旧会话，保留历史剪贴板记录。'
               : '首次升级后，请先为超级管理员设置个人登录密码，之后即可在首页用邮箱+密码进入个人剪贴板空间。'}
           </p>
           <form className="auth-form" onSubmit={(e) => void handleAdminRecoverySubmit(e)}>
@@ -436,7 +445,7 @@ export function AdminConsole() {
                 checked={signInAfterRecovery}
                 onChange={(e) => setSignInAfterRecovery(e.target.checked)}
               />
-              <span>保存后同时为当前浏览器签发个人空间登录态</span>
+              <span>保存后在本机登录个人空间</span>
             </label>
             <button
               type="submit"
@@ -447,13 +456,15 @@ export function AdminConsole() {
               保存管理员密码
             </button>
           </form>
-        </article>
+        <button className="btn cancel" onClick={() => recoveryDialog.current?.close()}>取消</button>
+      </dialog>
 
-        {/* Create Ordinary User */}
-        <article className="admin-panel">
-          <h2 className="panel-title">添加普通用户</h2>
+      <dialog className="app-dialog" ref={createDialog} aria-label="添加用户"
+        onClose={() => setNewTempPw('')}>
+          <h2>添加用户</h2>
+          {dialogError}
           <p className="panel-desc">
-            仅通过后台开通账号（禁止公开注册）。新账号首次登录将被强制要求修改临时密码，改密前无法访问剪贴板。
+            首次登录须修改临时密码。请通过私密渠道交付密码。
           </p>
           <form className="auth-form" onSubmit={(e) => void handleCreateUser(e)}>
             <label className="form-field">
@@ -470,7 +481,7 @@ export function AdminConsole() {
               />
             </label>
             <label className="form-field">
-              <span className="form-label">初始临时密码（仅本次可见，后台只存哈希）</span>
+              <span className="form-label">临时密码（仅本次可见）</span>
               <div style={{ display: 'flex', gap: 8 }}>
                 <input
                   type="text"
@@ -559,20 +570,21 @@ export function AdminConsole() {
               创建账号
             </button>
           </form>
-        </article>
-      </section>
+        <button className="btn cancel" onClick={() => createDialog.current?.close()}>取消</button>
+      </dialog>
 
-      {/* User Directory */}
       <section className="admin-panel" aria-label="用户管理列表">
         <div className="panel-header-row">
-          <div>
-            <h2 className="panel-title">账号列表与用量管理</h2>
-            <p className="panel-desc" style={{ marginBottom: 0 }}>
-              管理员仅可管理账号状态、配额、留存期限与设备会话，无权也无接口浏览他人剪贴板正文或图片。
-            </p>
-          </div>
+          <h2>用户管理</h2>
+          <button className="btn" onClick={() => {
+            setFeedback(null);
+            recoveryDialog.current?.showModal();
+          }}>{adminSession.admin.hasPassword ? '管理员密码' : '设置管理员密码'}</button>
+          <button className="btn btn-primary" onClick={() => {
+            setFeedback(null);
+            createDialog.current?.showModal();
+          }}><Icon name="plus" />添加用户</button>
         </div>
-
         <div className="admin-table-wrap">
           <table className="admin-table" data-testid="admin-users-table">
             <thead>
@@ -622,7 +634,7 @@ export function AdminConsole() {
                   <td>
                     <div className="admin-row-actions">
                       <button type="button" className="btn btn-sm" onClick={() => openEditQuota(user)}>
-                        配额/留存
+                        配额与留存
                       </button>
                       <button type="button" className="btn btn-sm" onClick={() => void openSessionsModal(user)}>
                         设备会话
@@ -654,8 +666,11 @@ export function AdminConsole() {
         </div>
       </section>
 
+      <p className="security-note"><Icon name="shield" /> Cloudflare Access 已验证 · 管理员无法查看其他用户的剪贴板内容</p>
+
       {/* Edit Quota & Retention Dialog */}
       <dialog ref={editDialogRef} className="app-dialog" aria-labelledby="edit-quota-title">
+        {dialogError}
         <h2 id="edit-quota-title" style={{ margin: '0 0 8px', fontSize: 16 }}>
           调整配额与保留期限：{editingUser?.email}
         </h2>
@@ -727,6 +742,7 @@ export function AdminConsole() {
 
       {/* Reset Ordinary User Password Dialog */}
       <dialog ref={resetDialogRef} className="app-dialog" aria-labelledby="reset-pw-title">
+        {dialogError}
         <h2 id="reset-pw-title" style={{ margin: '0 0 8px', fontSize: 16 }}>
           重置用户密码：{resetTarget?.email}
         </h2>
@@ -775,6 +791,7 @@ export function AdminConsole() {
 
       {/* User Device Sessions Dialog */}
       <dialog ref={sessionsDialogRef} className="app-dialog sessions-dialog" aria-labelledby="sessions-title">
+        {dialogError}
         <div className="panel-header-row" style={{ marginBottom: 12 }}>
           <h2 id="sessions-title" style={{ margin: 0, fontSize: 16 }}>
             设备会话：{sessionsTarget?.email}
@@ -791,6 +808,7 @@ export function AdminConsole() {
           )}
         </div>
 
+        {toast && <div className="banner banner-info" role="status">{toast}</div>}
         {loadingSessions ? (
           <p style={{ color: 'var(--ink-muted)' }}>正在加载设备会话…</p>
         ) : sessionsList.length === 0 ? (

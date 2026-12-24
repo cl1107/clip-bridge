@@ -1,3 +1,4 @@
+import { Mark } from './Symbols';
 import { useState, type FormEvent } from 'react';
 import { SESSION_POLICY } from '../../shared/constants';
 import type { SessionResponse } from '../../shared/types';
@@ -47,9 +48,7 @@ export function ForcedPasswordChangeView(props: ForcedPasswordChangeViewProps) {
     <main className="gate-screen">
       <section className="gate-card login-card" aria-label="首次登录修改密码">
         <div className="brand-group">
-          <div className="brand-mark" aria-hidden="true">
-            CB
-          </div>
+          <Mark />
           <div>
             <h1 className="brand-title">请先设置新的个人密码</h1>
             <p className="brand-subtitle">当前账号：{props.email}</p>

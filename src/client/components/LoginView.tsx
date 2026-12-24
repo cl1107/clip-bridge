@@ -1,3 +1,4 @@
+import { Mark, Icon } from './Symbols';
 import { useState, type FormEvent } from 'react';
 import { LIMITS } from '../../shared/constants';
 import type { SessionResponse } from '../../shared/types';
@@ -45,16 +46,16 @@ export function LoginView(props: LoginViewProps) {
   };
 
   return (
-    <main className="gate-screen">
+    <main className="gate-screen login-screen">
       <section className="gate-card login-card" aria-label="账号登录">
-        <div className="brand-group">
-          <div className="brand-mark" aria-hidden="true">
-            CB
-          </div>
-          <div>
-            <h1 className="brand-title">Clip Bridge · 个人双向剪贴板</h1>
-            <p className="brand-subtitle">仅面向获准使用的个人设备 · 账号间严格隔离</p>
-          </div>
+        <div className="identity">
+          <div className="brand-group"><Mark /><strong className="brand-title">Clip Bridge</strong></div>
+          <p>在自己的设备间同步文本、代码和图片</p>
+        </div>
+        <div className="login-fields">
+        <div>
+          <h1>登录个人空间</h1>
+
         </div>
 
         {error && (
@@ -95,7 +96,7 @@ export function LoginView(props: LoginViewProps) {
           </label>
 
           <label className="form-field">
-            <span className="form-label">本机设备别名（可选，仅自己空间可见）</span>
+            <span className="form-label">设备别名 <small>可选 · 仅自己可见</small></span>
             <input
               type="text"
               className="form-input"
@@ -114,20 +115,20 @@ export function LoginView(props: LoginViewProps) {
             data-testid="login-submit"
             disabled={submitting || email.trim() === '' || password.length === 0}
           >
-            {submitting ? '正在验证登录…' : '登录个人空间'}
+            {submitting ? '正在验证登录…' : '登录个人空间'} <Icon name="arrow" />
           </button>
         </form>
 
         <div className="login-footnote">
-          <p style={{ margin: '0 0 6px' }}>
-            本服务<strong>禁止公开注册</strong>，请使用超级管理员分配的邮箱与密码登录。正常操作自动滑动续期 7 天（最长连续 30 天），后台轮询不计入活跃。
-          </p>
-          <p style={{ margin: 0 }}>
-            管理员身份引导或忘记管理员密码？{' '}
-            <a href="/admin" className="inline-link" data-testid="admin-portal-link">
-              前往超级管理员后台（需 Cloudflare Access 验证）
-            </a>
-          </p>
+          <p>请使用管理员分配的账号登录，禁止公开注册。</p>
+          <details>
+            <summary>登录有效期</summary>
+            操作后续期 7 天，最长连续登录 30 天。后台同步不计入活跃。
+          </details>
+          <a href="/admin" className="inline-link" data-testid="admin-portal-link">
+            <Icon name="shield" /> 管理员入口 <Icon name="next" />
+          </a>
+        </div>
         </div>
       </section>
     </main>
