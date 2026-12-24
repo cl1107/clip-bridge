@@ -1,21 +1,37 @@
 import {
+  DEFAULT_TTL_SECONDS,
   LIMITS,
+  MAX_TTL_SECONDS,
   POLLING,
+  SESSION_POLICY,
   isAllowedTtl,
   isSupportedImageMime,
   type AllowedTtlSeconds,
   type SupportedImageMime,
 } from '../shared/constants';
 import type {
+  AdminOverviewResponse,
+  AdminUserSessionItem,
+  AdminUserSummary,
   ClipSummary,
   ImageClipSummary,
+  SessionInfoSnapshot,
   SiteStatusSnapshot,
   TextClipSummary,
   UsageSnapshot,
+  UserRole,
+  UserStatus,
 } from '../shared/types';
 import type { RuntimeConfig } from './config';
 import type { EncryptedBlobPayload, KeyRing } from './crypto';
-import { AppError, type BlobKind, type UserId, type VerifiedIdentity } from './types';
+import { generateOpaqueToken, sha256Hex } from './password';
+import {
+  AppError,
+  type BlobKind,
+  type SessionId,
+  type UserId,
+  type VerifiedIdentity,
+} from './types';
 
 const textDecoder = new TextDecoder();
 
@@ -24,11 +40,34 @@ export interface UserRow {
   readonly auth_issuer: string;
   readonly auth_subject: string;
   readonly email: string;
+  readonly role: UserRole;
+  readonly status: UserStatus;
+  readonly password_hash: string | null;
+  readonly must_change_password: number;
+  readonly password_updated_at: number | null;
+  readonly last_login_at: number | null;
+  readonly default_ttl_seconds: number;
+  readonly max_ttl_seconds: number;
   readonly revision: number;
   readonly item_count: number;
   readonly total_bytes: number;
   readonly max_items: number;
   readonly max_bytes: number;
+  readonly created_at: number;
+}
+
+export interface SessionRow {
+  readonly id: SessionId;
+  readonly user_id: UserId;
+  readonly token_hash: string;
+  readonly device_label: string;
+  readonly user_agent: string;
+  readonly created_at: number;
+  readonly last_active_at: number;
+  readonly idle_expires_at: number;
+  readonly absolute_expires_at: number;
+  readonly revoked_at: number | null;
+  readonly revoke_reason: string | null;
 }
 
 interface SiteStatsRow {
@@ -71,6 +110,13 @@ interface BlobDbRow {
   readonly expires_at: number;
 }
 
+const USER_SELECT_COLS = `
+  id, auth_issuer, auth_subject, email, role, status,
+  password_hash, must_change_password, password_updated_at, last_login_at,
+  default_ttl_seconds, max_ttl_seconds,
+  revision, item_count, total_bytes, max_items, max_bytes, created_at
+`;
+
 function randomPrefixedId(prefix: string): string {
   const bytes = crypto.getRandomValues(new Uint8Array(16));
   let hex = '';
@@ -78,6 +124,21 @@ function randomPrefixedId(prefix: string): string {
     hex += bytes[i]!.toString(16).padStart(2, '0');
   }
   return `${prefix}_${hex}`;
+}
+
+export function normalizeUserTtl(raw: number, fallback: AllowedTtlSeconds): AllowedTtlSeconds {
+  return isAllowedTtl(raw) ? raw : fallback;
+}
+
+export function toSessionSnapshot(session: SessionRow): SessionInfoSnapshot {
+  return {
+    id: session.id,
+    deviceLabel: session.device_label,
+    createdAt: session.created_at,
+    lastActiveAt: session.last_active_at,
+    idleExpiresAt: session.idle_expires_at,
+    absoluteExpiresAt: session.absolute_expires_at,
+  };
 }
 
 export function toUint8Array(value: unknown): Uint8Array {
@@ -96,12 +157,12 @@ export function toUint8Array(value: unknown): Uint8Array {
   throw new AppError(500, 'BLOB_DECODE_ERROR', '数据库二进制对象格式无效。');
 }
 
-export function buildUsageSnapshot(user: UserRow, config: RuntimeConfig): UsageSnapshot {
+export function buildUsageSnapshot(user: UserRow): UsageSnapshot {
   return {
     itemCount: user.item_count,
     totalBytes: user.total_bytes,
-    maxItems: config.userMaxItems,
-    maxBytes: config.userMaxBytes,
+    maxItems: user.max_items,
+    maxBytes: user.max_bytes,
   };
 }
 
@@ -125,7 +186,7 @@ export async function getDbSizeBytes(
       return row.db_bytes;
     }
   } catch {
-    // Fallback if pragma is restricted in a particular environment
+    // Fallback if pragma is restricted
   }
   return 0;
 }
@@ -207,7 +268,6 @@ export async function getSiteStatsWithDbSize(
     };
   }
 
-  let dbBytes = 0;
   if (dbSizeOverride) {
     const custom = await dbSizeOverride();
     if (custom !== null) {
@@ -215,11 +275,10 @@ export async function getSiteStatsWithDbSize(
     }
   }
   const metaSize = (result.meta as { size_after?: number } | undefined)?.size_after;
-  if (typeof metaSize === 'number' && Number.isFinite(metaSize) && metaSize > 0) {
-    dbBytes = metaSize;
-  } else {
-    dbBytes = await getDbSizeBytes(db);
-  }
+  const dbBytes =
+    typeof metaSize === 'number' && Number.isFinite(metaSize) && metaSize > 0
+      ? metaSize
+      : await getDbSizeBytes(db);
   return { siteStats, dbBytes };
 }
 
@@ -228,16 +287,20 @@ export async function getSiteStats(db: D1Database, config: RuntimeConfig): Promi
   return siteStats;
 }
 
-export async function resolveOrCreateUser(params: {
+// Binds Cloudflare Access verified identity to the unique super_admin row.
+// Preserves existing owner user.id, clips, and quotas; NEVER takes over a different subject by email alone.
+export async function resolveOrCreateSuperAdmin(params: {
   readonly db: D1Database;
   readonly identity: VerifiedIdentity;
   readonly config: RuntimeConfig;
   readonly nowMs: number;
 }): Promise<UserRow> {
+  if (params.identity.email !== params.config.superAdminEmail) {
+    throw new AppError(403, 'ADMIN_FORBIDDEN', '仅限唯一超级管理员访问管理入口。');
+  }
+
   const existing = await params.db
-    .prepare(
-      'SELECT id, auth_issuer, auth_subject, email, revision, item_count, total_bytes, max_items, max_bytes FROM users WHERE auth_issuer = ?1 AND auth_subject = ?2',
-    )
+    .prepare(`SELECT ${USER_SELECT_COLS} FROM users WHERE auth_issuer = ?1 AND auth_subject = ?2`)
     .bind(params.identity.issuer, params.identity.subject)
     .first<UserRow>();
 
@@ -249,10 +312,19 @@ export async function resolveOrCreateUser(params: {
         '当前身份邮箱与历史绑定记录不一致，已拒绝访问。',
       );
     }
+    if (existing.role !== 'super_admin' || existing.status !== 'active') {
+      await params.db
+        .prepare(
+          "UPDATE users SET role = 'super_admin', status = 'active', updated_at = ?1 WHERE id = ?2",
+        )
+        .bind(params.nowMs, existing.id)
+        .run();
+      return { ...existing, role: 'super_admin', status: 'active' };
+    }
     return existing;
   }
 
-  // Enforce: recreating/replacing an identity with the same email must NEVER auto-takeover an old account
+  // Prevent email-only takeover of an existing historical user row bound to a different subject
   const emailOwner = await params.db
     .prepare('SELECT id FROM users WHERE email = ?1')
     .bind(params.identity.email)
@@ -262,7 +334,7 @@ export async function resolveOrCreateUser(params: {
     throw new AppError(
       403,
       'IDENTITY_CONFLICT',
-      '该邮箱已绑定到历史身份主体，账号重建或更换身份后不会自动接管旧空间。',
+      '该邮箱已绑定到历史身份主体，账号重建或更换主体后不能自动接管历史数据。',
     );
   }
 
@@ -271,56 +343,40 @@ export async function resolveOrCreateUser(params: {
     await params.db
       .prepare(
         `INSERT INTO users (
-          id, auth_issuer, auth_subject, email, revision, item_count, total_bytes,
-          max_items, max_bytes, created_at, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, 0, 0, 0, ?5, ?6, ?7, ?7)`,
+          id, auth_issuer, auth_subject, email, role, status,
+          password_hash, must_change_password, default_ttl_seconds, max_ttl_seconds,
+          revision, item_count, total_bytes, max_items, max_bytes, created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, 'super_admin', 'active', NULL, 0, ?5, ?6, 0, 0, 0, ?7, ?8, ?9, ?9)`,
       )
       .bind(
         newUserId,
         params.identity.issuer,
         params.identity.subject,
         params.identity.email,
+        DEFAULT_TTL_SECONDS,
+        MAX_TTL_SECONDS,
         params.config.userMaxItems,
         params.config.userMaxBytes,
         params.nowMs,
       )
       .run();
   } catch {
-    // Handle concurrent first-login race cleanly
     const raced = await params.db
-      .prepare(
-        'SELECT id, auth_issuer, auth_subject, email, revision, item_count, total_bytes, max_items, max_bytes FROM users WHERE auth_issuer = ?1 AND auth_subject = ?2',
-      )
+      .prepare(`SELECT ${USER_SELECT_COLS} FROM users WHERE auth_issuer = ?1 AND auth_subject = ?2`)
       .bind(params.identity.issuer, params.identity.subject)
       .first<UserRow>();
     if (raced && raced.email === params.identity.email) {
       return raced;
     }
-    throw new AppError(
-      403,
-      'IDENTITY_CONFLICT',
-      '该邮箱已绑定到其他身份主体，已拒绝接管。',
-    );
+    throw new AppError(403, 'IDENTITY_CONFLICT', '该邮箱已绑定到其他身份主体，已拒绝接管。');
   }
 
-  return {
-    id: newUserId,
-    auth_issuer: params.identity.issuer,
-    auth_subject: params.identity.subject,
-    email: params.identity.email,
-    revision: 0,
-    item_count: 0,
-    total_bytes: 0,
-    max_items: params.config.userMaxItems,
-    max_bytes: params.config.userMaxBytes,
-  };
+  return getUserById(params.db, newUserId);
 }
 
 export async function getUserById(db: D1Database, userId: UserId): Promise<UserRow> {
   const row = await db
-    .prepare(
-      'SELECT id, auth_issuer, auth_subject, email, revision, item_count, total_bytes, max_items, max_bytes FROM users WHERE id = ?1',
-    )
+    .prepare(`SELECT ${USER_SELECT_COLS} FROM users WHERE id = ?1`)
     .bind(userId)
     .first<UserRow>();
   if (!row) {
@@ -329,6 +385,788 @@ export async function getUserById(db: D1Database, userId: UserId): Promise<UserR
   return row;
 }
 
+export async function getUserByEmailForLogin(db: D1Database, email: string): Promise<UserRow | null> {
+  return db
+    .prepare(`SELECT ${USER_SELECT_COLS} FROM users WHERE email = ?1`)
+    .bind(email)
+    .first<UserRow>();
+}
+
+// Login brute-force protection (hashed email + hashed IP windows, never stores raw failed emails/IPs)
+export async function checkLoginRateLimit(params: {
+  readonly db: D1Database;
+  readonly emailHash: string;
+  readonly ipHash: string;
+  readonly nowMs: number;
+}): Promise<void> {
+  const rows = await params.db
+    .prepare(
+      `SELECT scope, locked_until FROM login_rate_limits
+       WHERE (scope = 'email' AND key_hash = ?1)
+          OR (scope = 'ip' AND key_hash = ?2)`,
+    )
+    .bind(params.emailHash, params.ipHash)
+    .all<{ scope: string; locked_until: number }>();
+
+  let maxLockedUntil = 0;
+  for (const row of rows.results) {
+    if (row.locked_until > params.nowMs && row.locked_until > maxLockedUntil) {
+      maxLockedUntil = row.locked_until;
+    }
+  }
+  if (maxLockedUntil > params.nowMs) {
+    const retryAfter = Math.max(1, Math.ceil((maxLockedUntil - params.nowMs) / 1000));
+    throw new AppError(
+      429,
+      'LOGIN_RATE_LIMITED',
+      `登录尝试过于频繁，请在 ${retryAfter} 秒后再试。`,
+      retryAfter,
+    );
+  }
+}
+
+async function bumpLoginFailureBucket(params: {
+  readonly db: D1Database;
+  readonly scope: 'email' | 'ip';
+  readonly keyHash: string;
+  readonly maxFails: number;
+  readonly nowMs: number;
+}): Promise<void> {
+  const windowMs = SESSION_POLICY.LOGIN_WINDOW_MS;
+  const existing = await params.db
+    .prepare('SELECT fail_count, window_start FROM login_rate_limits WHERE scope = ?1 AND key_hash = ?2')
+    .bind(params.scope, params.keyHash)
+    .first<{ fail_count: number; window_start: number }>();
+
+  const withinWindow = existing && params.nowMs - existing.window_start < windowMs;
+  const nextCount = withinWindow ? existing.fail_count + 1 : 1;
+  const nextWindowStart = withinWindow ? existing.window_start : params.nowMs;
+  const lockedUntil = nextCount >= params.maxFails ? nextWindowStart + windowMs : 0;
+  const expiresAt = nextWindowStart + windowMs + 60_000;
+
+  await params.db
+    .prepare(
+      `INSERT INTO login_rate_limits (scope, key_hash, fail_count, window_start, locked_until, expires_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+       ON CONFLICT (scope, key_hash)
+       DO UPDATE SET fail_count = excluded.fail_count,
+                     window_start = excluded.window_start,
+                     locked_until = excluded.locked_until,
+                     expires_at = excluded.expires_at`,
+    )
+    .bind(params.scope, params.keyHash, nextCount, nextWindowStart, lockedUntil, expiresAt)
+    .run();
+}
+
+export async function recordLoginFailure(params: {
+  readonly db: D1Database;
+  readonly emailHash: string;
+  readonly ipHash: string;
+  readonly nowMs: number;
+  readonly config: RuntimeConfig;
+}): Promise<void> {
+  await Promise.all([
+    bumpLoginFailureBucket({
+      db: params.db,
+      scope: 'email',
+      keyHash: params.emailHash,
+      maxFails: params.config.loginEmailMaxFails,
+      nowMs: params.nowMs,
+    }),
+    bumpLoginFailureBucket({
+      db: params.db,
+      scope: 'ip',
+      keyHash: params.ipHash,
+      maxFails: params.config.loginIpMaxFails,
+      nowMs: params.nowMs,
+    }),
+  ]);
+}
+
+export async function clearEmailLoginFailures(params: {
+  readonly db: D1Database;
+  readonly emailHash: string;
+}): Promise<void> {
+  await params.db
+    .prepare("DELETE FROM login_rate_limits WHERE scope = 'email' AND key_hash = ?1")
+    .bind(params.emailHash)
+    .run();
+}
+
+// Server-side revocable sessions with 7-day idle sliding renewal & 30-day absolute cap
+export async function createUserSession(params: {
+  readonly expectedHash: string | null;
+  readonly db: D1Database;
+  readonly userId: UserId;
+  readonly deviceLabel: string;
+  readonly userAgent: string;
+  readonly nowMs: number;
+}): Promise<{ readonly rawToken: string; readonly session: SessionRow }> {
+  const sessionId = randomPrefixedId('ses') as SessionId;
+  const rawToken = generateOpaqueToken();
+  const tokenHash = await sha256Hex(rawToken);
+  const idleExpiresAt = params.nowMs + SESSION_POLICY.IDLE_TTL_MS;
+  const absoluteExpiresAt = params.nowMs + SESSION_POLICY.ABSOLUTE_MAX_MS;
+
+  // Recheck the verified credentials inside the same transaction as session issuance.
+  const results = await params.db.batch([
+    params.db
+      .prepare(
+        `INSERT INTO user_sessions (
+          id, user_id, token_hash, device_label, user_agent,
+          created_at, last_active_at, idle_expires_at, absolute_expires_at,
+          revoked_at, revoke_reason
+        ) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, NULL, NULL
+          FROM users WHERE id = ?2 AND status = 'active' AND password_hash = ?9`,
+      )
+      .bind(
+        sessionId,
+        params.userId,
+        tokenHash,
+        params.deviceLabel,
+        params.userAgent,
+        params.nowMs,
+        idleExpiresAt,
+        absoluteExpiresAt,
+        params.expectedHash,
+      ),
+    params.db
+      .prepare('UPDATE users SET last_login_at = ?1, updated_at = ?1 WHERE id = ?2 AND EXISTS (SELECT 1 FROM user_sessions WHERE id = ?3)')
+      .bind(params.nowMs, params.userId, sessionId),
+  ]);
+  if (results[0]?.meta.changes !== 1) {
+    throw new AppError(401, 'AUTH_SESSION_EXPIRED', '凭据或会话已变更，请重新登录。');
+  }
+
+  return {
+    rawToken,
+    session: {
+      id: sessionId,
+      user_id: params.userId,
+      token_hash: tokenHash,
+      device_label: params.deviceLabel,
+      user_agent: params.userAgent,
+      created_at: params.nowMs,
+      last_active_at: params.nowMs,
+      idle_expires_at: idleExpiresAt,
+      absolute_expires_at: absoluteExpiresAt,
+      revoked_at: null,
+      revoke_reason: null,
+    },
+  };
+}
+
+export async function authenticateSessionToken(params: {
+  readonly db: D1Database;
+  readonly rawToken: string;
+  readonly nowMs: number;
+}): Promise<{ readonly user: UserRow; readonly session: SessionRow } | null> {
+  const tokenHash = await sha256Hex(params.rawToken);
+  const session = await params.db
+    .prepare(
+      `SELECT id, user_id, token_hash, device_label, user_agent,
+              created_at, last_active_at, idle_expires_at, absolute_expires_at,
+              revoked_at, revoke_reason
+       FROM user_sessions
+       WHERE token_hash = ?1`,
+    )
+    .bind(tokenHash)
+    .first<SessionRow>();
+
+  if (!session) return null;
+  if (session.revoked_at !== null) return null;
+  const effectiveExpiry = Math.min(session.idle_expires_at, session.absolute_expires_at);
+  if (params.nowMs >= effectiveExpiry) return null;
+
+  const user = await params.db
+    .prepare(`SELECT ${USER_SELECT_COLS} FROM users WHERE id = ?1`)
+    .bind(session.user_id)
+    .first<UserRow>();
+
+  if (!user || user.status !== 'active') return null;
+
+  return { user, session };
+}
+
+// Slides idle expiry forward by 7d (capped at 30d absolute) ONLY for real interactive user actions.
+export async function touchSessionIfEligible(params: {
+  readonly db: D1Database;
+  readonly session: SessionRow;
+  readonly nowMs: number;
+}): Promise<{ readonly session: SessionRow; readonly renewed: boolean }> {
+  if (params.nowMs - params.session.last_active_at < SESSION_POLICY.RENEW_WRITE_THROTTLE_MS) {
+    return { session: params.session, renewed: false };
+  }
+
+  const nextIdleExpiresAt = Math.min(
+    params.nowMs + SESSION_POLICY.IDLE_TTL_MS,
+    params.session.absolute_expires_at,
+  );
+
+  const result = await params.db
+    .prepare(
+      `UPDATE user_sessions
+       SET last_active_at = ?1,
+           idle_expires_at = ?2
+       WHERE id = ?3 AND revoked_at IS NULL AND absolute_expires_at > ?1 AND idle_expires_at > ?1`,
+    )
+    .bind(params.nowMs, nextIdleExpiresAt, params.session.id)
+    .run();
+
+  if ((result.meta.changes ?? 0) === 0) {
+    return { session: params.session, renewed: false };
+  }
+
+  return {
+    renewed: true,
+    session: {
+      ...params.session,
+      last_active_at: params.nowMs,
+      idle_expires_at: nextIdleExpiresAt,
+    },
+  };
+}
+
+export async function revokeSessionById(params: {
+  readonly db: D1Database;
+  readonly userId: UserId;
+  readonly sessionId: string;
+  readonly nowMs: number;
+  readonly reason: string;
+}): Promise<boolean> {
+  const result = await params.db
+    .prepare(
+      `UPDATE user_sessions
+       SET revoked_at = ?1, revoke_reason = ?2
+       WHERE id = ?3 AND user_id = ?4 AND revoked_at IS NULL`,
+    )
+    .bind(params.nowMs, params.reason, params.sessionId, params.userId)
+    .run();
+  return (result.meta.changes ?? 0) > 0;
+}
+
+export async function revokeAllUserSessions(params: {
+  readonly db: D1Database;
+  readonly userId: UserId;
+  readonly nowMs: number;
+  readonly reason: string;
+}): Promise<number> {
+  const result = await params.db
+    .prepare(
+      `UPDATE user_sessions
+       SET revoked_at = ?1, revoke_reason = ?2
+       WHERE user_id = ?3 AND revoked_at IS NULL`,
+    )
+    .bind(params.nowMs, params.reason, params.userId)
+    .run();
+  return result.meta.changes ?? 0;
+}
+
+export async function changeOwnPasswordAtomic(params: {
+  readonly expectedHash: string | null;
+  readonly sessionId: string;
+  readonly db: D1Database;
+  readonly userId: UserId;
+  readonly newPasswordHash: string;
+  readonly deviceLabel: string;
+  readonly userAgent: string;
+  readonly nowMs: number;
+}): Promise<{ readonly rawToken: string; readonly session: SessionRow; readonly user: UserRow }> {
+  const sessionId = randomPrefixedId('ses') as SessionId;
+  const rawToken = generateOpaqueToken();
+  const tokenHash = await sha256Hex(rawToken);
+  const idleExpiresAt = params.nowMs + SESSION_POLICY.IDLE_TTL_MS;
+  const absoluteExpiresAt = params.nowMs + SESSION_POLICY.ABSOLUTE_MAX_MS;
+
+  // Recheck the verified credentials inside the same transaction as session issuance.
+  const results = await params.db.batch([
+    params.db
+      .prepare(
+        `UPDATE users
+         SET password_hash = ?1,
+             must_change_password = 0,
+             password_updated_at = ?2,
+             updated_at = ?2
+         WHERE id = ?3 AND status = 'active' AND password_hash = ?4
+           AND EXISTS (SELECT 1 FROM user_sessions WHERE id = ?5 AND user_id = ?3
+             AND revoked_at IS NULL AND idle_expires_at > ?2 AND absolute_expires_at > ?2)`,
+      )
+      .bind(params.newPasswordHash, params.nowMs, params.userId, params.expectedHash, params.sessionId),
+    params.db
+      .prepare(
+        `UPDATE user_sessions
+         SET revoked_at = ?1, revoke_reason = 'password_changed'
+         WHERE user_id = ?2 AND revoked_at IS NULL
+           AND EXISTS (SELECT 1 FROM users WHERE id = ?2 AND password_hash = ?3)`,
+      )
+      .bind(params.nowMs, params.userId, params.newPasswordHash),
+    params.db
+      .prepare(
+        `INSERT INTO user_sessions (
+          id, user_id, token_hash, device_label, user_agent,
+          created_at, last_active_at, idle_expires_at, absolute_expires_at,
+          revoked_at, revoke_reason
+        ) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, NULL, NULL
+          FROM users WHERE id = ?2 AND status = 'active' AND password_hash = ?9`,
+      )
+      .bind(
+        sessionId,
+        params.userId,
+        tokenHash,
+        params.deviceLabel,
+        params.userAgent,
+        params.nowMs,
+        idleExpiresAt,
+        absoluteExpiresAt,
+        params.newPasswordHash,
+      ),
+  ]);
+  if (results[0]?.meta.changes !== 1) {
+    throw new AppError(401, 'AUTH_SESSION_EXPIRED', '凭据或会话已变更，请重新登录。');
+  }
+
+  const user = await getUserById(params.db, params.userId);
+  return {
+    rawToken,
+    user,
+    session: {
+      id: sessionId,
+      user_id: params.userId,
+      token_hash: tokenHash,
+      device_label: params.deviceLabel,
+      user_agent: params.userAgent,
+      created_at: params.nowMs,
+      last_active_at: params.nowMs,
+      idle_expires_at: idleExpiresAt,
+      absolute_expires_at: absoluteExpiresAt,
+      revoked_at: null,
+      revoke_reason: null,
+    },
+  };
+}
+
+// Super admin self-recovery via Access OTP: updates own password, revokes old sessions,
+// preserves own historical clips, and optionally creates a new app session.
+export async function setSuperAdminPasswordAtomic(params: {
+  readonly db: D1Database;
+  readonly adminUserId: UserId;
+  readonly newPasswordHash: string;
+  readonly signIn: boolean;
+  readonly deviceLabel: string;
+  readonly userAgent: string;
+  readonly nowMs: number;
+}): Promise<{ readonly rawToken: string | null; readonly session: SessionRow | null }> {
+  const statements: D1PreparedStatement[] = [
+    params.db
+      .prepare(
+        `UPDATE users
+         SET password_hash = ?1,
+             must_change_password = 0,
+             password_updated_at = ?2,
+             updated_at = ?2
+         WHERE id = ?3 AND role = 'super_admin'`,
+      )
+      .bind(params.newPasswordHash, params.nowMs, params.adminUserId),
+    params.db
+      .prepare(
+        `UPDATE user_sessions
+         SET revoked_at = ?1, revoke_reason = 'admin_self_recovery'
+         WHERE user_id = ?2 AND revoked_at IS NULL`,
+      )
+      .bind(params.nowMs, params.adminUserId),
+  ];
+
+  let rawToken: string | null = null;
+  let session: SessionRow | null = null;
+
+  if (params.signIn) {
+    const sessionId = randomPrefixedId('ses') as SessionId;
+    rawToken = generateOpaqueToken();
+    const tokenHash = await sha256Hex(rawToken);
+    const idleExpiresAt = params.nowMs + SESSION_POLICY.IDLE_TTL_MS;
+    const absoluteExpiresAt = params.nowMs + SESSION_POLICY.ABSOLUTE_MAX_MS;
+
+    statements.push(
+      params.db
+        .prepare(
+          `INSERT INTO user_sessions (
+            id, user_id, token_hash, device_label, user_agent,
+            created_at, last_active_at, idle_expires_at, absolute_expires_at,
+            revoked_at, revoke_reason
+          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, NULL, NULL)`,
+        )
+        .bind(
+          sessionId,
+          params.adminUserId,
+          tokenHash,
+          params.deviceLabel,
+          params.userAgent,
+          params.nowMs,
+          idleExpiresAt,
+          absoluteExpiresAt,
+        ),
+      params.db
+        .prepare('UPDATE users SET last_login_at = ?1, updated_at = ?1 WHERE id = ?2')
+        .bind(params.nowMs, params.adminUserId),
+    );
+
+    session = {
+      id: sessionId,
+      user_id: params.adminUserId,
+      token_hash: tokenHash,
+      device_label: params.deviceLabel,
+      user_agent: params.userAgent,
+      created_at: params.nowMs,
+      last_active_at: params.nowMs,
+      idle_expires_at: idleExpiresAt,
+      absolute_expires_at: absoluteExpiresAt,
+      revoked_at: null,
+      revoke_reason: null,
+    };
+  }
+
+  await params.db.batch(statements);
+  return { rawToken, session };
+}
+
+// Admin operations (strictly metadata & sessions; NEVER exposes any user's clip content)
+export async function countActiveUserSessions(
+  db: D1Database,
+  userId: UserId,
+  nowMs: number,
+): Promise<number> {
+  const row = await db
+    .prepare(
+      `SELECT COUNT(*) AS cnt
+       FROM user_sessions
+       WHERE user_id = ?1 AND revoked_at IS NULL AND idle_expires_at > ?2 AND absolute_expires_at > ?2`,
+    )
+    .bind(userId, nowMs)
+    .first<{ cnt: number }>();
+  return row?.cnt ?? 0;
+}
+
+export async function adminGetOverview(params: {
+  readonly db: D1Database;
+  readonly config: RuntimeConfig;
+  readonly nowMs: number;
+  readonly getDbSizeOverride?: () => Promise<number | null>;
+}): Promise<AdminOverviewResponse> {
+  const [{ siteStats, dbBytes }, usersRes, sessionCountsRes] = await Promise.all([
+    getSiteStatsWithDbSize(params.db, params.config, params.getDbSizeOverride),
+    params.db
+      .prepare(`SELECT ${USER_SELECT_COLS} FROM users ORDER BY CASE WHEN role = 'super_admin' THEN 0 ELSE 1 END, created_at ASC`)
+      .all<UserRow>(),
+    params.db
+      .prepare(
+        `SELECT user_id, COUNT(*) AS cnt
+         FROM user_sessions
+         WHERE revoked_at IS NULL AND idle_expires_at > ?1 AND absolute_expires_at > ?1
+         GROUP BY user_id`,
+      )
+      .bind(params.nowMs)
+      .all<{ user_id: string; cnt: number }>(),
+  ]);
+
+  const activeMap = new Map<string, number>();
+  let totalActiveSessions = 0;
+  for (const row of sessionCountsRes.results) {
+    activeMap.set(row.user_id, row.cnt);
+    totalActiveSessions += row.cnt;
+  }
+
+  let activeUsers = 0;
+  let disabledUsers = 0;
+  const users: AdminUserSummary[] = usersRes.results.map((u) => {
+    if (u.status === 'active') activeUsers += 1;
+    else disabledUsers += 1;
+    return {
+      id: u.id,
+      email: u.email,
+      role: u.role,
+      status: u.status,
+      hasPassword: u.password_hash !== null && u.password_hash.length > 0,
+      mustChangePassword: u.must_change_password === 1,
+      itemCount: u.item_count,
+      totalBytes: u.total_bytes,
+      maxItems: u.max_items,
+      maxBytes: u.max_bytes,
+      defaultTtlSeconds: normalizeUserTtl(u.default_ttl_seconds, DEFAULT_TTL_SECONDS),
+      maxTtlSeconds: normalizeUserTtl(u.max_ttl_seconds, MAX_TTL_SECONDS),
+      lastLoginAt: u.last_login_at,
+      createdAt: u.created_at,
+      activeSessionCount: activeMap.get(u.id) ?? 0,
+    };
+  });
+
+  return {
+    serverTime: params.nowMs,
+    site: {
+      totalUsers: users.length,
+      activeUsers,
+      disabledUsers,
+      totalActiveSessions,
+      totalItems: siteStats.total_items,
+      totalPayloadBytes: siteStats.total_payload_bytes,
+      siteMaxPayloadBytes: params.config.siteMaxPayloadBytes,
+      dbBytes,
+      siteDbWarnBytes: params.config.siteDbWarnBytes,
+      siteDbStopBytes: params.config.siteDbStopBytes,
+      siteStatus: computeSiteStatus({ siteStats, dbBytes, config: params.config }),
+    },
+    users,
+  };
+}
+
+export async function adminCreateUser(params: {
+  readonly db: D1Database;
+  readonly config: RuntimeConfig;
+  readonly email: string;
+  readonly passwordHash: string;
+  readonly maxItems: number;
+  readonly maxBytes: number;
+  readonly defaultTtlSeconds: AllowedTtlSeconds;
+  readonly maxTtlSeconds: AllowedTtlSeconds;
+  readonly nowMs: number;
+}): Promise<AdminUserSummary> {
+  if (params.email === params.config.superAdminEmail) {
+    throw new AppError(
+      409,
+      'SUPER_ADMIN_EMAIL_RESERVED',
+      '该邮箱为唯一超级管理员保留，请直接使用管理员密码引导功能。',
+    );
+  }
+
+  const existing = await params.db
+    .prepare('SELECT id FROM users WHERE email = ?1')
+    .bind(params.email)
+    .first<{ id: string }>();
+  if (existing) {
+    throw new AppError(409, 'USER_EMAIL_EXISTS', '该邮箱账号已存在。');
+  }
+
+  const newUserId = randomPrefixedId('usr') as UserId;
+  await params.db
+    .prepare(
+      `INSERT INTO users (
+        id, auth_issuer, auth_subject, email, role, status,
+        password_hash, must_change_password, password_updated_at, last_login_at,
+        default_ttl_seconds, max_ttl_seconds,
+        revision, item_count, total_bytes, max_items, max_bytes, created_at, updated_at
+      ) VALUES (?1, 'local-password', ?1, ?2, 'user', 'active', ?3, 1, ?4, NULL, ?5, ?6, 0, 0, 0, ?7, ?8, ?4, ?4)`,
+    )
+    .bind(
+      newUserId,
+      params.email,
+      params.passwordHash,
+      params.nowMs,
+      params.defaultTtlSeconds,
+      params.maxTtlSeconds,
+      params.maxItems,
+      params.maxBytes,
+    )
+    .run();
+
+  return {
+    id: newUserId,
+    email: params.email,
+    role: 'user',
+    status: 'active',
+    hasPassword: true,
+    mustChangePassword: true,
+    itemCount: 0,
+    totalBytes: 0,
+    maxItems: params.maxItems,
+    maxBytes: params.maxBytes,
+    defaultTtlSeconds: params.defaultTtlSeconds,
+    maxTtlSeconds: params.maxTtlSeconds,
+    lastLoginAt: null,
+    createdAt: params.nowMs,
+    activeSessionCount: 0,
+  };
+}
+
+export async function adminUpdateUser(params: {
+  readonly db: D1Database;
+  readonly targetUserId: UserId;
+  readonly status?: UserStatus;
+  readonly maxItems?: number;
+  readonly maxBytes?: number;
+  readonly defaultTtlSeconds?: AllowedTtlSeconds;
+  readonly maxTtlSeconds?: AllowedTtlSeconds;
+  readonly nowMs: number;
+}): Promise<AdminUserSummary> {
+  const target = await params.db
+    .prepare(`SELECT ${USER_SELECT_COLS} FROM users WHERE id = ?1`)
+    .bind(params.targetUserId)
+    .first<UserRow>();
+  if (!target) {
+    throw new AppError(404, 'USER_NOT_FOUND', '目标用户不存在。');
+  }
+
+  if (params.status === 'disabled' && target.role === 'super_admin') {
+    throw new AppError(400, 'CANNOT_DISABLE_SUPER_ADMIN', '不能禁用唯一超级管理员账号（防止自锁）。');
+  }
+
+  const nextStatus = params.status ?? target.status;
+  const nextMaxItems = params.maxItems ?? target.max_items;
+  const nextMaxBytes = params.maxBytes ?? target.max_bytes;
+  const nextMaxTtl = params.maxTtlSeconds ?? normalizeUserTtl(target.max_ttl_seconds, MAX_TTL_SECONDS);
+  const rawDefaultTtl =
+    params.defaultTtlSeconds ?? normalizeUserTtl(target.default_ttl_seconds, DEFAULT_TTL_SECONDS);
+  const nextDefaultTtl = rawDefaultTtl <= nextMaxTtl ? rawDefaultTtl : nextMaxTtl;
+
+  const statements: D1PreparedStatement[] = [
+    params.db
+      .prepare(
+        `UPDATE users
+         SET status = ?1,
+             max_items = ?2,
+             max_bytes = ?3,
+             default_ttl_seconds = ?4,
+             max_ttl_seconds = ?5,
+             updated_at = ?6
+         WHERE id = ?7`,
+      )
+      .bind(
+        nextStatus,
+        nextMaxItems,
+        nextMaxBytes,
+        nextDefaultTtl,
+        nextMaxTtl,
+        params.nowMs,
+        target.id,
+      ),
+  ];
+
+  // Immediately revoke all sessions when an account is disabled
+  if (nextStatus === 'disabled') {
+    statements.push(
+      params.db
+        .prepare(
+          `UPDATE user_sessions
+           SET revoked_at = ?1, revoke_reason = 'account_disabled'
+           WHERE user_id = ?2 AND revoked_at IS NULL`,
+        )
+        .bind(params.nowMs, target.id),
+    );
+  }
+
+  await params.db.batch(statements);
+  const activeSessionCount = await countActiveUserSessions(params.db, target.id, params.nowMs);
+
+  return {
+    id: target.id,
+    email: target.email,
+    role: target.role,
+    status: nextStatus,
+    hasPassword: target.password_hash !== null && target.password_hash.length > 0,
+    mustChangePassword: target.must_change_password === 1,
+    itemCount: target.item_count,
+    totalBytes: target.total_bytes,
+    maxItems: nextMaxItems,
+    maxBytes: nextMaxBytes,
+    defaultTtlSeconds: nextDefaultTtl,
+    maxTtlSeconds: nextMaxTtl,
+    lastLoginAt: target.last_login_at,
+    createdAt: target.created_at,
+    activeSessionCount,
+  };
+}
+
+// Resets an ordinary user's password: revokes all active sessions and forces password change on next login,
+// while preserving the user's existing encrypted clips and quotas.
+export async function adminResetOrdinaryUserPasswordAtomic(params: {
+  readonly db: D1Database;
+  readonly targetUserId: UserId;
+  readonly newPasswordHash: string;
+  readonly nowMs: number;
+}): Promise<{ readonly revokedSessionCount: number }> {
+  const target = await params.db
+    .prepare(`SELECT ${USER_SELECT_COLS} FROM users WHERE id = ?1`)
+    .bind(params.targetUserId)
+    .first<UserRow>();
+  if (!target) {
+    throw new AppError(404, 'USER_NOT_FOUND', '目标用户不存在。');
+  }
+  if (target.role === 'super_admin') {
+    throw new AppError(
+      400,
+      'USE_ADMIN_RECOVERY',
+      '超级管理员请使用「管理员密码恢复」入口重置个人密码。',
+    );
+  }
+
+  const results = await params.db.batch([
+    params.db
+      .prepare(
+        `UPDATE user_sessions
+         SET revoked_at = ?1, revoke_reason = 'admin_password_reset'
+         WHERE user_id = ?2 AND revoked_at IS NULL`,
+      )
+      .bind(params.nowMs, target.id),
+    params.db
+      .prepare(
+        `UPDATE users
+         SET password_hash = ?1,
+             must_change_password = 1,
+             password_updated_at = ?2,
+             updated_at = ?2
+         WHERE id = ?3`,
+      )
+      .bind(params.newPasswordHash, params.nowMs, target.id),
+  ]);
+
+  return {
+    revokedSessionCount: results[0]?.meta.changes ?? 0,
+  };
+}
+
+export async function listUserSessionsForAdmin(params: {
+  readonly db: D1Database;
+  readonly targetUserId: UserId;
+  readonly nowMs: number;
+}): Promise<readonly AdminUserSessionItem[]> {
+  const exists = await params.db
+    .prepare('SELECT id FROM users WHERE id = ?1')
+    .bind(params.targetUserId)
+    .first<{ id: string }>();
+  if (!exists) {
+    throw new AppError(404, 'USER_NOT_FOUND', '目标用户不存在。');
+  }
+
+  const res = await params.db
+    .prepare(
+      `SELECT id, user_id, token_hash, device_label, user_agent,
+              created_at, last_active_at, idle_expires_at, absolute_expires_at,
+              revoked_at, revoke_reason
+       FROM user_sessions
+       WHERE user_id = ?1
+       ORDER BY created_at DESC
+       LIMIT 50`,
+    )
+    .bind(params.targetUserId)
+    .all<SessionRow>();
+
+  return res.results.map((s) => {
+    const effectiveExpiry = Math.min(s.idle_expires_at, s.absolute_expires_at);
+    const isActive = s.revoked_at === null && params.nowMs < effectiveExpiry;
+    return {
+      id: s.id,
+      deviceLabel: s.device_label,
+      userAgent: s.user_agent,
+      createdAt: s.created_at,
+      lastActiveAt: s.last_active_at,
+      idleExpiresAt: s.idle_expires_at,
+      absoluteExpiresAt: s.absolute_expires_at,
+      revokedAt: s.revoked_at,
+      revokeReason: s.revoke_reason,
+      isActive,
+    };
+  });
+}
+
+// Clip cleanup + housekeeping (also purges expired sessions and login rate limits on hourly cron)
 export async function reclaimExpiredClips(params: {
   readonly db: D1Database;
   readonly nowMs: number;
@@ -398,6 +1236,7 @@ export async function reclaimExpiredClips(params: {
   let tombstoneIndex = -1;
   if (params.cleanHousekeeping) {
     tombstoneIndex = statements.length;
+    const revokedCutoff = params.nowMs - 7 * 24 * 60 * 60 * 1000;
     statements.push(
       params.db
         .prepare('DELETE FROM idempotency_tombstones WHERE expires_at <= ?1')
@@ -405,6 +1244,19 @@ export async function reclaimExpiredClips(params: {
     );
     statements.push(
       params.db.prepare('DELETE FROM rate_limits WHERE expires_at <= ?1').bind(params.nowMs),
+    );
+    statements.push(
+      params.db.prepare('DELETE FROM login_rate_limits WHERE expires_at <= ?1').bind(params.nowMs),
+    );
+    statements.push(
+      params.db
+        .prepare(
+          `DELETE FROM user_sessions
+           WHERE idle_expires_at <= ?1
+              OR absolute_expires_at <= ?1
+              OR (revoked_at IS NOT NULL AND revoked_at <= ?2)`,
+        )
+        .bind(params.nowMs, revokedCutoff),
     );
   }
 
@@ -635,7 +1487,8 @@ export async function getUserClipBinaryBlob(params: {
     expiresAt: row.expires_at,
   });
 
-  const rawMime = params.blobKind === 'thumb' ? row.thumb_mime_type ?? row.mime_type : row.mime_type;
+  const rawMime =
+    params.blobKind === 'thumb' ? (row.thumb_mime_type ?? row.mime_type) : row.mime_type;
   const mimeType: SupportedImageMime = isSupportedImageMime(rawMime) ? rawMime : 'image/webp';
   return { bytes, mimeType };
 }
@@ -742,6 +1595,16 @@ export async function createClipAtomic(params: {
   const { db, config, keyRing, nowMs, input } = params;
   let currentUser = params.user;
 
+  // Enforce per-user retention ceiling
+  const userMaxTtl = normalizeUserTtl(currentUser.max_ttl_seconds, MAX_TTL_SECONDS);
+  if (input.ttlSeconds > userMaxTtl) {
+    throw new AppError(
+      400,
+      'TTL_EXCEEDS_USER_LIMIT',
+      '所选留存时长超过当前账号允许的最大保留期限。',
+    );
+  }
+
   // 1. Check idempotency replay before touching quota or rate limits
   const existing = await findExistingByIdempotency({
     db,
@@ -786,8 +1649,8 @@ export async function createClipAtomic(params: {
   let dbBytes = await getDbSizeBytes(db, params.getDbSizeOverride);
 
   const userNearLimit =
-    currentUser.item_count + 1 > config.userMaxItems ||
-    currentUser.total_bytes + payloadBytes > config.userMaxBytes;
+    currentUser.item_count + 1 > currentUser.max_items ||
+    currentUser.total_bytes + payloadBytes > currentUser.max_bytes;
   const siteNearLimit =
     siteStats.total_payload_bytes + payloadBytes > config.siteMaxPayloadBytes ||
     dbBytes >= config.siteDbWarnBytes;
@@ -851,9 +1714,8 @@ export async function createClipAtomic(params: {
     ];
   }
 
-  // 5. Execute all writes, quotas, rate limits, and revision bump inside ONE atomic D1 batch
+  // 5. Execute all writes, per-user quotas, rate limits, and revision bump inside ONE atomic D1 batch
   const statements: D1PreparedStatement[] = [
-    // Rate limit: per minute
     db
       .prepare(
         `INSERT INTO rate_limits (user_id, bucket_type, bucket_key, count, limit_value, expires_at)
@@ -861,9 +1723,13 @@ export async function createClipAtomic(params: {
          ON CONFLICT (user_id, bucket_type, bucket_key)
          DO UPDATE SET count = count + 1, limit_value = excluded.limit_value`,
       )
-      .bind(currentUser.id, rateWindows.minuteKey, config.rateLimitPerMinute, rateWindows.minuteExpiresAt),
+      .bind(
+        currentUser.id,
+        rateWindows.minuteKey,
+        config.rateLimitPerMinute,
+        rateWindows.minuteExpiresAt,
+      ),
 
-    // Rate limit: per day
     db
       .prepare(
         `INSERT INTO rate_limits (user_id, bucket_type, bucket_key, count, limit_value, expires_at)
@@ -873,21 +1739,18 @@ export async function createClipAtomic(params: {
       )
       .bind(currentUser.id, rateWindows.dayKey, config.rateLimitPerDay, rateWindows.dayExpiresAt),
 
-    // Atomic user quota + revision bump (enforced by trg_users_quota_check)
+    // Preserve per-user max_items / max_bytes enforced atomically by trg_users_quota_check
     db
       .prepare(
         `UPDATE users
          SET item_count = item_count + 1,
              total_bytes = total_bytes + ?1,
-             max_items = ?2,
-             max_bytes = ?3,
              revision = revision + 1,
-             updated_at = ?4
-         WHERE id = ?5`,
+             updated_at = ?2
+         WHERE id = ?3`,
       )
-      .bind(payloadBytes, config.userMaxItems, config.userMaxBytes, nowMs, currentUser.id),
+      .bind(payloadBytes, nowMs, currentUser.id),
 
-    // Atomic site quota update (enforced by trg_site_stats_quota_check)
     db
       .prepare(
         `UPDATE site_stats
@@ -899,7 +1762,6 @@ export async function createClipAtomic(params: {
       )
       .bind(payloadBytes, config.siteMaxPayloadBytes, nowMs),
 
-    // Insert clip metadata (enforces UNIQUE(user_id, idempotency_key) & trg_clips_no_resurrect_tombstone)
     input.kind === 'text'
       ? db
           .prepare(
@@ -1000,14 +1862,14 @@ export async function createClipAtomic(params: {
       throw new AppError(
         409,
         'USER_QUOTA_COUNT_EXCEEDED',
-        `个人空间已达 ${config.userMaxItems} 条上限，请删除部分记录后重试，本地草稿已保留。`,
+        `个人空间已达 ${currentUser.max_items} 条上限，请删除部分记录后重试，本地草稿已保留。`,
       );
     }
     if (message.includes('ERR_USER_QUOTA_BYTES')) {
       throw new AppError(
         409,
         'USER_QUOTA_BYTES_EXCEEDED',
-        '个人空间已达 50 MiB 容量上限，请删除部分记录后重试，本地草稿已保留。',
+        '个人空间已达容量上限，请删除部分记录后重试，本地草稿已保留。',
       );
     }
     if (message.includes('ERR_SITE_QUOTA_BYTES')) {
@@ -1017,11 +1879,7 @@ export async function createClipAtomic(params: {
         '站点有效载荷空间已达 250 MiB 上限，暂停新增，请清理旧记录。',
       );
     }
-    if (
-      message.includes('UNIQUE constraint failed') &&
-      message.includes('idempotency_key')
-    ) {
-      // Concurrent duplicate submission: entire batch rolled back, so rate limit was NOT double-counted!
+    if (message.includes('UNIQUE constraint failed') && message.includes('idempotency_key')) {
       const replayed = await findExistingByIdempotency({
         db,
         userId: currentUser.id,

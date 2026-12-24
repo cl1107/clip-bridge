@@ -2,6 +2,19 @@ export const ALLOWED_TTL_SECONDS = [600, 3600, 86400, 604800] as const;
 export type AllowedTtlSeconds = (typeof ALLOWED_TTL_SECONDS)[number];
 
 export const DEFAULT_TTL_SECONDS: AllowedTtlSeconds = 86400;
+export const MAX_TTL_SECONDS: AllowedTtlSeconds = 604800;
+
+export const SESSION_POLICY = {
+  IDLE_TTL_MS: 7 * 24 * 60 * 60 * 1000, // 7 days sliding idle window
+  ABSOLUTE_MAX_MS: 30 * 24 * 60 * 60 * 1000, // 30 days hard cap
+  RENEW_WRITE_THROTTLE_MS: 5 * 60 * 1000, // Update D1 session at most once per 5 min on active use
+  LOGIN_WINDOW_MS: 15 * 60 * 1000, // 15-minute login failure window
+  LOGIN_EMAIL_MAX_FAILS: 5,
+  LOGIN_IP_MAX_FAILS: 20,
+  PASSWORD_MIN_LENGTH: 12,
+  PASSWORD_MAX_LENGTH: 128,
+  PBKDF2_ITERATIONS: 50_000, // Balanced for Cloudflare Workers Free 10 ms CPU limit (including 2x PBKDF2 on change-password)
+} as const;
 
 export const LIMITS = {
   TEXT_MAX_BYTES: 64 * 1024, // 64 KiB UTF-8
@@ -13,6 +26,8 @@ export const LIMITS = {
   THUMB_MAX_EDGE: 320, // px
   USER_MAX_ITEMS: 100,
   USER_MAX_BYTES: 50 * 1024 * 1024, // 50 MiB
+  USER_QUOTA_ITEMS_HARD_CAP: 1000,
+  USER_QUOTA_BYTES_HARD_CAP: 250 * 1024 * 1024, // 250 MiB
   SITE_MAX_PAYLOAD_BYTES: 250 * 1024 * 1024, // 250 MiB
   SITE_DB_WARN_BYTES: 350_000_000, // 350 MB
   SITE_DB_STOP_BYTES: 400_000_000, // 400 MB

@@ -1,7 +1,8 @@
 import type { AllowedTtlSeconds, SupportedImageMime } from './constants';
 
 export type ClipKind = 'text' | 'image';
-
+export type UserRole = 'user' | 'super_admin';
+export type UserStatus = 'active' | 'disabled';
 export type SyncMode = 'normal' | 'degraded' | 'manual_only';
 
 export interface UsageSnapshot {
@@ -33,13 +34,29 @@ export interface LimitsConfigSnapshot {
   readonly rateLimitPerDay: number;
   readonly allowedTtls: readonly AllowedTtlSeconds[];
   readonly defaultTtl: AllowedTtlSeconds;
+  readonly maxTtl: AllowedTtlSeconds;
+}
+
+export interface SessionInfoSnapshot {
+  readonly id: string;
+  readonly deviceLabel: string;
+  readonly createdAt: number;
+  readonly lastActiveAt: number;
+  readonly idleExpiresAt: number;
+  readonly absoluteExpiresAt: number;
 }
 
 export interface SessionResponse {
   readonly user: {
     readonly id: string;
     readonly email: string;
+    readonly role: UserRole;
+    readonly mustChangePassword: boolean;
+    readonly defaultTtlSeconds: AllowedTtlSeconds;
+    readonly maxTtlSeconds: AllowedTtlSeconds;
+    readonly lastLoginAt: number | null;
   };
+  readonly session: SessionInfoSnapshot;
   readonly csrfToken: string;
   readonly revision: number;
   readonly serverTime: number;
@@ -127,6 +144,69 @@ export interface ClearAllResponse {
   readonly revision: number;
   readonly serverTime: number;
   readonly usage: UsageSnapshot;
+}
+
+// Admin Console DTOs (never exposes any user's clip content or password hashes)
+export interface AdminUserSummary {
+  readonly id: string;
+  readonly email: string;
+  readonly role: UserRole;
+  readonly status: UserStatus;
+  readonly hasPassword: boolean;
+  readonly mustChangePassword: boolean;
+  readonly itemCount: number;
+  readonly totalBytes: number;
+  readonly maxItems: number;
+  readonly maxBytes: number;
+  readonly defaultTtlSeconds: AllowedTtlSeconds;
+  readonly maxTtlSeconds: AllowedTtlSeconds;
+  readonly lastLoginAt: number | null;
+  readonly createdAt: number;
+  readonly activeSessionCount: number;
+}
+
+export interface AdminUserSessionItem {
+  readonly id: string;
+  readonly deviceLabel: string;
+  readonly userAgent: string;
+  readonly createdAt: number;
+  readonly lastActiveAt: number;
+  readonly idleExpiresAt: number;
+  readonly absoluteExpiresAt: number;
+  readonly revokedAt: number | null;
+  readonly revokeReason: string | null;
+  readonly isActive: boolean;
+}
+
+export interface AdminSessionResponse {
+  readonly admin: {
+    readonly id: string;
+    readonly email: string;
+    readonly hasPassword: boolean;
+    readonly mustChangePassword: boolean;
+    readonly lastLoginAt: number | null;
+    readonly activeSessionCount: number;
+  };
+  readonly csrfToken: string;
+  readonly serverTime: number;
+}
+
+export interface AdminOverviewResponse {
+  readonly serverTime: number;
+  readonly site: {
+    readonly totalUsers: number;
+    readonly activeUsers: number;
+    readonly disabledUsers: number;
+    readonly totalActiveSessions: number;
+    readonly totalItems: number;
+    readonly totalPayloadBytes: number;
+    readonly siteMaxPayloadBytes: number;
+    readonly dbBytes: number;
+    readonly siteDbWarnBytes: number;
+    readonly siteDbStopBytes: number;
+    readonly siteStatus: SiteStatusSnapshot;
+  };
+  readonly users: readonly AdminUserSummary[];
 }
 
 export interface ApiErrorBody {

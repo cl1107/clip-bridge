@@ -7,12 +7,14 @@ import {
   type ChangeEvent,
   type ClipboardEvent,
   type DragEvent,
+  type FormEvent,
   type KeyboardEvent,
 } from 'react';
 import {
   ALLOWED_TTL_SECONDS,
   DEFAULT_TTL_SECONDS,
   LIMITS,
+  SESSION_POLICY,
   type AllowedTtlSeconds,
 } from '../shared/constants';
 import type {
@@ -22,8 +24,10 @@ import type {
   SiteStatusSnapshot,
   UsageSnapshot,
 } from '../shared/types';
-import { ApiClientError, ClipBridgeApi, generateIdempotencyKey } from './api';
+import { ApiClientError, ClipBridgeApi, generateIdempotencyKey, type ActivityMode } from './api';
 import { LazyThumb } from './components/LazyThumb';
+import { LoginView } from './components/LoginView';
+import { ForcedPasswordChangeView } from './components/PasswordForms';
 import {
   formatBytes,
   formatRemainingTtl,
@@ -139,9 +143,17 @@ export function App() {
   const [toast, setToast] = useState<string | null>(null);
   const [nowTickMs, setNowTickMs] = useState<number>(() => Date.now());
 
+  // Self-service password change modal state
+  const [pwCurrent, setPwCurrent] = useState('');
+  const [pwNext, setPwNext] = useState('');
+  const [pwConfirm, setPwConfirm] = useState('');
+  const [pwSubmitting, setPwSubmitting] = useState(false);
+  const [pwError, setPwError] = useState('');
+
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const clearDialogRef = useRef<HTMLDialogElement | null>(null);
   const lightboxDialogRef = useRef<HTMLDialogElement | null>(null);
+  const passwordDialogRef = useRef<HTMLDialogElement | null>(null);
   const coordinatorRef = useRef<TabSyncCoordinator | null>(null);
   const resumeGeneration = useRef(0);
   const listGeneration = useRef(0);
@@ -195,7 +207,7 @@ export function App() {
       resumeGeneration.current++;
       listGeneration.current++;
       revokeAllObjectUrls();
-      api.clearCsrfToken();
+      api.clearAuth();
       setSession(null);
       setUsage(null);
       setSiteStatus(null);
@@ -222,7 +234,13 @@ export function App() {
     (err: unknown, fallbackMessage: string): string => {
       if (err instanceof ApiClientError) {
         if (err.isAuthExpired) {
-          wipeAllClientState('登录会话已失效或已退出，为保护数据已清空当前页面，请重新登录。');
+          wipeAllClientState('登录会话已失效或已被撤销，为保护数据已清空当前页面，请重新登录。');
+          return err.message;
+        }
+        if (err.isPasswordChangeRequired) {
+          setSession((prev) =>
+            prev ? { ...prev, user: { ...prev.user, mustChangePassword: true } } : prev,
+          );
           return err.message;
         }
         if (err.isNetworkError) {
@@ -237,7 +255,7 @@ export function App() {
   );
 
   const loadClips = useCallback(
-    async (kind: FilterKind, cursor?: string | null) => {
+    async (kind: FilterKind, cursor?: string | null, activity: ActivityMode = 'background') => {
       const generation = ++listGeneration.current;
       const append = Boolean(cursor);
       if (append) {
@@ -247,7 +265,12 @@ export function App() {
       }
 
       try {
-        const res = await api.listClips({ kind, cursor: cursor ?? null, limit: LIMITS.DEFAULT_PAGE_SIZE });
+        const res = await api.listClips({
+          kind,
+          cursor: cursor ?? null,
+          limit: LIMITS.DEFAULT_PAGE_SIZE,
+          activity,
+        });
         if (generation !== listGeneration.current) return false;
         setOfflineBanner(null);
         setServerOffsetMs(res.serverTime - Date.now());
@@ -419,6 +442,35 @@ export function App() {
     }
   }, [api, handleApiFailure, loadClips, pruneLocallyExpired]);
 
+  const applyAuthenticatedSession = useCallback(
+    async (sess: SessionResponse) => {
+      try {
+        const prevMarker = window.localStorage.getItem(LAST_USER_HASH_KEY);
+        if (prevMarker && prevMarker !== sess.user.id) {
+          clearNonContentPreferences();
+          setDeviceAlias(sess.session.deviceLabel || '本机设备');
+        }
+        window.localStorage.setItem(LAST_USER_HASH_KEY, sess.user.id);
+      } catch {
+        // Ignore storage errors
+      }
+
+      setSession(sess);
+      setUsage(sess.usage);
+      setSiteStatus(sess.siteStatus);
+      setRevision(sess.revision);
+      setTtlSeconds(sess.user.defaultTtlSeconds);
+      setServerOffsetMs(sess.serverTime - Date.now());
+      setLastSyncedAt(Date.now());
+      setAuthErrorMessage('');
+      setAuthState('ready');
+      if (!sess.user.mustChangePassword) {
+        await loadClips('all', null, 'background');
+      }
+    },
+    [loadClips],
+  );
+
   // Initial session bootstrap
   useEffect(() => {
     let active = true;
@@ -426,32 +478,12 @@ export function App() {
       try {
         const sess = await api.getSession();
         if (!active) return;
-
-        // Detect account switch in same browser and clear previous device alias marker
-        try {
-          const prevMarker = window.localStorage.getItem(LAST_USER_HASH_KEY);
-          if (prevMarker && prevMarker !== sess.user.id) {
-            clearNonContentPreferences();
-            setDeviceAlias('本机设备');
-          }
-          window.localStorage.setItem(LAST_USER_HASH_KEY, sess.user.id);
-        } catch {
-          // Ignore storage errors
-        }
-
-        setSession(sess);
-        setUsage(sess.usage);
-        setSiteStatus(sess.siteStatus);
-        setRevision(sess.revision);
-        setServerOffsetMs(sess.serverTime - Date.now());
-        setLastSyncedAt(Date.now());
-        setAuthState('ready');
-        await loadClips('all');
+        await applyAuthenticatedSession(sess);
       } catch (err) {
         if (!active) return;
         if (err instanceof ApiClientError && err.isAuthExpired) {
           setAuthState('unauthenticated');
-          setAuthErrorMessage(err.message);
+          setAuthErrorMessage('');
         } else {
           setAuthState('error');
           setAuthErrorMessage(
@@ -464,11 +496,11 @@ export function App() {
     return () => {
       active = false;
     };
-  }, [api, loadClips]);
+  }, [api, applyAuthenticatedSession]);
 
   // Set up multi-tab coordinator & visibility privacy veil when authenticated
   useEffect(() => {
-    if (authState !== 'ready' || !session) return;
+    if (authState !== 'ready' || !session || session.user.mustChangePassword) return;
 
     const coordinator = new TabSyncCoordinator(session.user.id, {
       onPollNeeded: () => runSyncCheck(),
@@ -775,7 +807,7 @@ export function App() {
 
   const handleFilterChange = (nextKind: FilterKind) => {
     setFilterKind(nextKind);
-    void loadClips(nextKind);
+    void loadClips(nextKind, null, 'interactive');
   };
 
   const handleCopyText = async (text: string) => {
@@ -890,16 +922,39 @@ export function App() {
 
   const handleLogout = async () => {
     coordinatorRef.current?.broadcastLogout();
-    let logoutUrl = '/cdn-cgi/access/logout';
     try {
-      const res = await api.logout();
-      logoutUrl = res.logoutUrl;
+      await api.logout();
     } catch {
       // Proceed to clear local state regardless
     }
     wipeAllClientState('您已退出登录，当前页面的内容、缩略图和草稿均已清除。', true);
-    if (window.location.protocol === 'https:') {
-      window.location.assign(logoutUrl);
+  };
+
+  const handleSelfChangePassword = async (event: FormEvent) => {
+    event.preventDefault();
+    if (pwSubmitting) return;
+    setPwError('');
+    if (pwNext.length < SESSION_POLICY.PASSWORD_MIN_LENGTH) {
+      setPwError(`新密码长度至少需要 ${SESSION_POLICY.PASSWORD_MIN_LENGTH} 位。`);
+      return;
+    }
+    if (pwNext !== pwConfirm) {
+      setPwError('两次输入的新密码不一致。');
+      return;
+    }
+    setPwSubmitting(true);
+    try {
+      const updated = await api.changePassword({ currentPassword: pwCurrent, newPassword: pwNext });
+      setPwCurrent('');
+      setPwNext('');
+      setPwConfirm('');
+      passwordDialogRef.current?.close();
+      await applyAuthenticatedSession(updated);
+      showToast('密码已修改，其他设备会话已自动失效');
+    } catch (err) {
+      setPwError(err instanceof ApiClientError ? err.message : '修改密码失败，请重试。');
+    } finally {
+      setPwSubmitting(false);
     }
   };
 
@@ -912,7 +967,7 @@ export function App() {
             <div className="brand-mark">CB</div>
             <div>
               <h1 className="brand-title">Clip Bridge</h1>
-              <p className="brand-subtitle">正在校验 Cloudflare Access 个人身份…</p>
+              <p className="brand-subtitle">正在校验当前登录会话…</p>
             </div>
           </div>
         </section>
@@ -920,7 +975,22 @@ export function App() {
     );
   }
 
-  if (authState === 'unauthenticated' || authState === 'error' || !session) {
+  if (authState === 'unauthenticated') {
+    return (
+      <LoginView
+        api={api}
+        initialNotice={authErrorMessage}
+        defaultDeviceAlias={deviceAlias}
+        onDeviceAliasChange={(alias) => {
+          setDeviceAlias(alias);
+          writeStoredDeviceAlias(alias);
+        }}
+        onLoggedIn={(sess) => void applyAuthenticatedSession(sess)}
+      />
+    );
+  }
+
+  if (authState === 'error' || !session) {
     return (
       <main className="gate-screen">
         <section className="gate-card" role="alert">
@@ -928,26 +998,37 @@ export function App() {
             <div className="brand-mark">CB</div>
             <div>
               <h1 className="brand-title">Clip Bridge · 个人双向剪贴板</h1>
-              <p className="brand-subtitle">仅面向获准使用的个人设备，需通过个人邮箱验证码登录</p>
+              <p className="brand-subtitle">服务暂时不可用或尚未完成安全配置</p>
             </div>
           </div>
           <div className="banner banner-danger">
-            <span>{authErrorMessage || '尚未登录或登录态已失效。'}</span>
+            <span>{authErrorMessage || '无法连接服务，请稍后重试。'}</span>
           </div>
-          <p style={{ margin: 0, fontSize: 13, color: 'var(--ink-secondary)' }}>
-            为保障数据隔离与隐私安全，登录失效时页面已清空全部正文、缩略图及草稿，未发送内容不会自动补发。
-          </p>
-          <div>
+          <div style={{ display: 'flex', gap: 10 }}>
             <button
               type="button"
               className="btn btn-primary"
               onClick={() => window.location.reload()}
             >
-              重新验证登录
+              重新加载
             </button>
+            <a href="/admin" className="btn">
+              管理员入口
+            </a>
           </div>
         </section>
       </main>
+    );
+  }
+
+  if (session.user.mustChangePassword) {
+    return (
+      <ForcedPasswordChangeView
+        api={api}
+        email={session.user.email}
+        onPasswordChanged={(updated) => void applyAuthenticatedSession(updated)}
+        onLogout={handleLogout}
+      />
     );
   }
 
@@ -991,6 +1072,23 @@ export function App() {
               placeholder="如 MacBook"
             />
           </label>
+
+          {session.user.role === 'super_admin' && (
+            <a href="/admin" className="btn btn-sm" data-testid="header-admin-link">
+              管理后台
+            </a>
+          )}
+
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => {
+              setPwError('');
+              passwordDialogRef.current?.showModal();
+            }}
+          >
+            修改密码
+          </button>
 
           <button type="button" className="btn btn-sm" onClick={() => void handleLogout()}>
             退出登录
@@ -1137,10 +1235,13 @@ export function App() {
                 value={ttlSeconds}
                 onChange={(e) => setTtlSeconds(Number(e.target.value) as AllowedTtlSeconds)}
               >
-                {ALLOWED_TTL_SECONDS.map((sec) => (
+                {(session.limits.allowedTtls.length > 0
+                  ? session.limits.allowedTtls
+                  : ALLOWED_TTL_SECONDS
+                ).map((sec) => (
                   <option key={sec} value={sec}>
                     {formatTtlOption(sec)}
-                    {sec === DEFAULT_TTL_SECONDS ? '（默认）' : ''}
+                    {sec === session.user.defaultTtlSeconds ? '（默认）' : ''}
                   </option>
                 ))}
               </select>
@@ -1222,7 +1323,7 @@ export function App() {
             type="button"
             className="btn btn-sm"
             disabled={loadingList}
-            onClick={() => void loadClips(filterKind)}
+            onClick={() => void loadClips(filterKind, null, 'interactive')}
           >
             {loadingList ? '刷新中…' : '刷新'}
           </button>
@@ -1339,7 +1440,7 @@ export function App() {
               type="button"
               className="btn"
               disabled={loadingMore}
-              onClick={() => void loadClips(filterKind, nextCursor)}
+              onClick={() => void loadClips(filterKind, nextCursor, 'interactive')}
             >
               {loadingMore ? '正在加载更多…' : '加载更多记录'}
             </button>
@@ -1502,6 +1603,70 @@ export function App() {
           </div>
         </div>
       )}
+
+      {/* Native Self-Service Change Password Dialog */}
+      <dialog ref={passwordDialogRef} className="app-dialog" aria-labelledby="change-pw-dialog-title">
+        <h2 id="change-pw-dialog-title" style={{ margin: '0 0 8px', fontSize: 16 }}>
+          修改个人密码
+        </h2>
+        <p style={{ margin: '0 0 12px', fontSize: 12.5, color: 'var(--ink-secondary)' }}>
+          修改密码后会保留您的现有剪贴板记录，同时立即撤销其他设备的登录会话。
+        </p>
+        {pwError && (
+          <div className="banner banner-danger" style={{ marginBottom: 10 }} role="alert">
+            <span>{pwError}</span>
+          </div>
+        )}
+        <form className="auth-form" onSubmit={(e) => void handleSelfChangePassword(e)}>
+          <label className="form-field">
+            <span className="form-label">当前密码</span>
+            <input
+              type="password"
+              className="form-input"
+              autoComplete="current-password"
+              required
+              value={pwCurrent}
+              onChange={(e) => setPwCurrent(e.target.value)}
+            />
+          </label>
+          <label className="form-field">
+            <span className="form-label">新密码（至少 12 位）</span>
+            <input
+              type="password"
+              className="form-input"
+              autoComplete="new-password"
+              required
+              minLength={SESSION_POLICY.PASSWORD_MIN_LENGTH}
+              value={pwNext}
+              onChange={(e) => setPwNext(e.target.value)}
+            />
+          </label>
+          <label className="form-field">
+            <span className="form-label">确认新密码</span>
+            <input
+              type="password"
+              className="form-input"
+              autoComplete="new-password"
+              required
+              minLength={SESSION_POLICY.PASSWORD_MIN_LENGTH}
+              value={pwConfirm}
+              onChange={(e) => setPwConfirm(e.target.value)}
+            />
+          </label>
+          <div className="dialog-actions">
+            <button
+              type="button"
+              className="btn"
+              onClick={() => passwordDialogRef.current?.close()}
+            >
+              取消
+            </button>
+            <button type="submit" className="btn btn-primary" disabled={pwSubmitting}>
+              {pwSubmitting ? '保存中…' : '确认修改'}
+            </button>
+          </div>
+        </form>
+      </dialog>
 
       {/* Native Confirm Dialog for Clear All */}
       <dialog ref={clearDialogRef} className="app-dialog" aria-labelledby="clear-dialog-title">

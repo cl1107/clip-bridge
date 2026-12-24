@@ -29,13 +29,13 @@
         "description": "Your Cloudflare Zero Trust team domain (e.g. your-team.cloudflareaccess.com) used to fetch Access JWKS and verify JWT issuer."
       },
       "ACCESS_AUD": {
-        "description": "Cloudflare Access Application Audience (AUD) tag for this app. Required; API rejects all requests if unset."
+        "description": "Cloudflare Access Application Audience (AUD) tag protecting /admin and /admin/api/*. Required; API fails closed if unset."
+      },
+      "SUPER_ADMIN_EMAIL": {
+        "description": "Trusted email address of the sole super administrator (Cloudflare account owner). Required; admin routes verify Access JWT email and bind its subject."
       },
       "CLIP_ENC_KEYS": {
         "description": "Application-layer AES-GCM-256 encryption key secret. Provide a random 32-byte base64 key (e.g. `openssl rand -base64 32`) or versioned JSON `{\"current\":\"v1\",\"keys\":{\"v1\":\"<base64>\"}}`. Keep unchanged across routine redeploys."
-      },
-      "ALLOWED_EMAILS": {
-        "description": "Optional defense-in-depth comma-separated allowlist of personal emails (in addition to Cloudflare Access email OTP policy)."
       }
     }
   },

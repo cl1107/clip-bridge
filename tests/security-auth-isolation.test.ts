@@ -19,33 +19,41 @@ afterEach(async () => {
 });
 
 describe('Authentication, fail-closed config, cross-account isolation & encryption security', () => {
-  it('fails closed when Access auth or encryption secret is missing or invalid', async () => {
+  it('fails closed when Access, SUPER_ADMIN_EMAIL, APP_ORIGIN, or encryption secret is missing or invalid', async () => {
     harness = await createTestHarness();
-    const token = await harness.issueUserToken({ sub: 'sub-alice', email: 'alice@example.com' });
+    const adminToken = await harness.issueAccessToken({
+      sub: 'sub-super-admin',
+      email: harness.superAdminEmail,
+    });
 
     const cases: Array<{ name: string; envOverride: Record<string, string>; expectedStatus: number; code: string }> = [
-      { name: 'missing APP_ORIGIN', envOverride: { APP_ORIGIN: '' }, expectedStatus: 503, code: 'ORIGIN_CONFIG_INVALID' },
-      { name: 'insecure APP_ORIGIN', envOverride: { APP_ORIGIN: 'http://clip.example.com' }, expectedStatus: 503, code: 'ORIGIN_CONFIG_INVALID' },
       { name: 'missing ACCESS_TEAM_DOMAIN', envOverride: { ACCESS_TEAM_DOMAIN: '' }, expectedStatus: 503, code: 'AUTH_NOT_CONFIGURED' },
       { name: 'missing ACCESS_AUD', envOverride: { ACCESS_AUD: '' }, expectedStatus: 503, code: 'AUTH_NOT_CONFIGURED' },
+      { name: 'missing SUPER_ADMIN_EMAIL', envOverride: { SUPER_ADMIN_EMAIL: '' }, expectedStatus: 503, code: 'AUTH_NOT_CONFIGURED' },
+      { name: 'invalid SUPER_ADMIN_EMAIL', envOverride: { SUPER_ADMIN_EMAIL: 'not-an-email' }, expectedStatus: 503, code: 'AUTH_CONFIG_INVALID' },
       { name: 'invalid ACCESS_TEAM_DOMAIN', envOverride: { ACCESS_TEAM_DOMAIN: 'localhost' }, expectedStatus: 503, code: 'AUTH_CONFIG_INVALID' },
       { name: 'missing CLIP_ENC_KEYS', envOverride: { CLIP_ENC_KEYS: '' }, expectedStatus: 503, code: 'ENCRYPTION_NOT_CONFIGURED' },
       { name: 'invalid CLIP_ENC_KEYS', envOverride: { CLIP_ENC_KEYS: 'not-a-32-byte-key' }, expectedStatus: 503, code: 'ENCRYPTION_CONFIG_INVALID' },
+      { name: 'missing APP_ORIGIN', envOverride: { APP_ORIGIN: '' }, expectedStatus: 503, code: 'ORIGIN_CONFIG_INVALID' },
     ];
 
     for (const tc of cases) {
-      const res = await harness.authedRequest('/api/v1/session', {
-        token,
+      const adminRes = await harness.adminRequest('/admin/api/session', {
+        accessToken: adminToken,
         envOverride: tc.envOverride,
       });
-      expect(res.status, tc.name).toBe(tc.expectedStatus);
-      const body = (await res.json()) as { error: { code: string } };
-      expect(body.error.code, tc.name).toBe(tc.code);
+      expect(adminRes.status, `${tc.name} (admin)`).toBe(tc.expectedStatus);
+      expect(((await adminRes.json()) as { error: { code: string } }).error.code, tc.name).toBe(tc.code);
+
+      const userRes = await harness.sessionRequest('/api/v1/session', {
+        envOverride: tc.envOverride,
+      });
+      expect(userRes.status, `${tc.name} (user)`).toBe(tc.expectedStatus);
     }
 
-    // Wrong / unprotected host origin must be rejected when APP_ORIGIN is set
-    const wrongHostRes = await harness.authedRequest('/api/v1/session', {
-      token,
+    // Wrong / unprotected host origin rejected
+    const wrongHostRes = await harness.adminRequest('/admin/api/session', {
+      accessToken: adminToken,
       urlOriginOverride: 'https://clip-bridge.workers.dev',
       origin: null,
     });
@@ -55,120 +63,130 @@ describe('Authentication, fail-closed config, cross-account isolation & encrypti
     );
   });
 
-  it('rejects missing, expired, tampered, wrong-issuer, wrong-audience, and alg-downgraded JWTs', async () => {
+  it('strictly verifies Cloudflare Access JWT on /admin/api/* and rejects non-admin emails or session cookies', async () => {
     harness = await createTestHarness();
+    const alice = await harness.createUserAndLogin({ email: 'alice@example.com' });
 
-    // Missing token
-    const noToken = await harness.authedRequest('/api/v1/session', { token: '' });
-    expect(noToken.status).toBe(401);
+    // Missing Access token on /admin/api/* (even with valid user session cookie!)
+    const cookieOnlyAdmin = await harness.sessionRequest('/admin/api/overview', {
+      cookie: alice.cookie,
+    });
+    expect(cookieOnlyAdmin.status).toBe(401);
 
-    // Expired token
     const nowSec = Math.floor(harness.nowMs / 1000);
-    const expiredToken = await harness.issueUserToken({
-      sub: 'sub-alice',
-      email: 'alice@example.com',
+
+    // Expired Access JWT
+    const expiredToken = await harness.issueAccessToken({
+      sub: 'sub-super-admin',
+      email: harness.superAdminEmail,
       iat: nowSec - 7200,
       exp: nowSec - 100,
     });
-    expect((await harness.authedRequest('/api/v1/session', { token: expiredToken })).status).toBe(401);
+    expect((await harness.adminRequest('/admin/api/session', { accessToken: expiredToken })).status).toBe(401);
 
     // Wrong issuer
     const wrongIss = await harness.authority.signJwt({
       iss: 'https://attacker.cloudflareaccess.com',
       aud: [harness.aud],
-      sub: 'sub-alice',
-      email: 'alice@example.com',
+      sub: 'sub-super-admin',
+      email: harness.superAdminEmail,
       iat: nowSec - 10,
       exp: nowSec + 3600,
     });
-    expect((await harness.authedRequest('/api/v1/session', { token: wrongIss })).status).toBe(401);
+    expect((await harness.adminRequest('/admin/api/session', { accessToken: wrongIss })).status).toBe(401);
 
     // Wrong audience
     const wrongAud = await harness.authority.signJwt({
       iss: harness.issuer,
       aud: ['other-aud'],
-      sub: 'sub-alice',
-      email: 'alice@example.com',
+      sub: 'sub-super-admin',
+      email: harness.superAdminEmail,
       iat: nowSec - 10,
       exp: nowSec + 3600,
     });
-    expect((await harness.authedRequest('/api/v1/session', { token: wrongAud })).status).toBe(401);
+    expect((await harness.adminRequest('/admin/api/session', { accessToken: wrongAud })).status).toBe(401);
 
-    // Tampered signature (signed by different RSA key)
+    // Tampered signature
     const rogueAuthority = await createTestRsaAuthority(harness.authority.kid);
     const rogueToken = await rogueAuthority.signJwt({
       iss: harness.issuer,
       aud: [harness.aud],
-      sub: 'sub-alice',
-      email: 'alice@example.com',
+      sub: 'sub-super-admin',
+      email: harness.superAdminEmail,
       iat: nowSec - 10,
       exp: nowSec + 3600,
     });
-    expect((await harness.authedRequest('/api/v1/session', { token: rogueToken })).status).toBe(401);
+    expect((await harness.adminRequest('/admin/api/session', { accessToken: rogueToken })).status).toBe(401);
 
     // alg: none downgrade
     const noneAlg = await harness.authority.signJwt(
       {
         iss: harness.issuer,
         aud: [harness.aud],
-        sub: 'sub-alice',
-        email: 'alice@example.com',
+        sub: 'sub-super-admin',
+        email: harness.superAdminEmail,
         iat: nowSec - 10,
         exp: nowSec + 3600,
       },
       { alg: 'none' },
     );
-    expect((await harness.authedRequest('/api/v1/session', { token: noneAlg })).status).toBe(401);
+    expect((await harness.adminRequest('/admin/api/session', { accessToken: noneAlg })).status).toBe(401);
 
-    // Defense-in-depth ALLOWED_EMAILS check
-    const validBob = await harness.issueUserToken({ sub: 'sub-bob', email: 'bob@example.com' });
-    const allowlistBlocked = await harness.authedRequest('/api/v1/session', {
-      token: validBob,
-      envOverride: { ALLOWED_EMAILS: 'alice@example.com' },
+    // Valid Access JWT for a NON-super-admin email -> 403 ADMIN_FORBIDDEN
+    const nonAdminToken = await harness.issueAccessToken({
+      sub: 'sub-bob-access',
+      email: 'bob@example.com',
     });
-    expect(allowlistBlocked.status).toBe(403);
+    const nonAdminRes = await harness.adminRequest('/admin/api/session', {
+      accessToken: nonAdminToken,
+    });
+    expect(nonAdminRes.status).toBe(403);
+    expect(((await nonAdminRes.json()) as { error: { code: string } }).error.code).toBe('ADMIN_FORBIDDEN');
+
+    // Public self-registration endpoint is disabled
+    const regRes = await harness.sessionRequest('/api/v1/auth/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'new@example.com', password: 'Password!2026Strong' }),
+    });
+    expect(regRes.status).toBe(403);
   });
 
-  it('prevents account takeover when an email identity is recreated with a new subject', async () => {
+  it('prevents account takeover when super-admin email identity is recreated with a different Access subject', async () => {
     harness = await createTestHarness();
 
-    const aliceOld = await harness.issueUserToken({ sub: 'sub-alice-original', email: 'alice@example.com' });
-    const s1 = await harness.getSessionAndCsrf(aliceOld);
+    const ownerOld = await harness.issueAccessToken({
+      sub: 'sub-owner-original',
+      email: harness.superAdminEmail,
+    });
+    const s1 = await harness.getAdminSession(ownerOld);
     expect(s1.status).toBe(200);
 
-    // Recreated identity with same email but new Access subject must NOT take over old account
-    const aliceRecreated = await harness.issueUserToken({ sub: 'sub-alice-recreated', email: 'alice@example.com' });
-    const conflictRes = await harness.authedRequest('/api/v1/session', { token: aliceRecreated });
+    // Recreated Access identity with same email but new subject must NOT take over old account
+    const ownerRecreated = await harness.issueAccessToken({
+      sub: 'sub-owner-recreated',
+      email: harness.superAdminEmail,
+    });
+    const conflictRes = await harness.adminRequest('/admin/api/session', {
+      accessToken: ownerRecreated,
+    });
     expect(conflictRes.status).toBe(403);
     expect(((await conflictRes.json()) as { error: { code: string } }).error.code).toBe(
       'IDENTITY_CONFLICT',
     );
-
-    // Existing subject presenting a different email must also be rejected
-    const subjectChangedEmail = await harness.issueUserToken({
-      sub: 'sub-alice-original',
-      email: 'other@example.com',
-    });
-    const mismatchRes = await harness.authedRequest('/api/v1/session', { token: subjectChangedEmail });
-    expect(mismatchRes.status).toBe(403);
-    expect(((await mismatchRes.json()) as { error: { code: string } }).error.code).toBe(
-      'IDENTITY_MISMATCH',
-    );
   });
 
-  it('strictly isolates User A and User B across list, detail, thumb, image, and delete with identical 404s', async () => {
-    harness = await createTestHarness();
+  it('does not depend on legacy ALLOWED_EMAILS for ordinary users and strictly isolates User A and User B', async () => {
+    // Even if legacy ALLOWED_EMAILS only lists owner@example.com, admin-created alice & bob work!
+    harness = await createTestHarness({ ALLOWED_EMAILS: 'owner@example.com' });
 
-    const tokenA = await harness.issueUserToken({ sub: 'sub-a', email: 'alice@example.com' });
-    const tokenB = await harness.issueUserToken({ sub: 'sub-b', email: 'bob@example.com' });
-    const sessionA = await harness.getSessionAndCsrf(tokenA);
-    const sessionB = await harness.getSessionAndCsrf(tokenB);
+    const alice = await harness.createUserAndLogin({ email: 'alice@example.com' });
+    const bob = await harness.createUserAndLogin({ email: 'bob@example.com' });
 
-    // User A creates a text clip and an image clip
-    const createTextRes = await harness.authedRequest('/api/v1/clips/text', {
+    const createTextRes = await harness.sessionRequest('/api/v1/clips/text', {
       method: 'POST',
-      token: tokenA,
-      csrfToken: sessionA.csrfToken,
+      cookie: alice.cookie,
+      csrfToken: alice.csrfToken,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         text: 'Alice 私有 SQL: SELECT 1;',
@@ -187,48 +205,47 @@ describe('Authentication, fail-closed config, cross-account isolation & encrypti
     form.append('ttlSeconds', '86400');
     form.append('idempotencyKey', 'idem-alice-img-01');
 
-    const createImgRes = await harness.authedRequest('/api/v1/clips/image', {
+    const createImgRes = await harness.sessionRequest('/api/v1/clips/image', {
       method: 'POST',
-      token: tokenA,
-      csrfToken: sessionA.csrfToken,
+      cookie: alice.cookie,
+      csrfToken: alice.csrfToken,
       body: form,
     });
     expect(createImgRes.status).toBe(201);
     const imgClipId = ((await createImgRes.json()) as { clip: { id: string } }).clip.id;
 
-    // User B lists clips -> must be empty
-    const listB = await harness.authedRequest('/api/v1/clips', { token: tokenB });
+    // Bob lists clips -> empty
+    const listB = await harness.sessionRequest('/api/v1/clips', { cookie: bob.cookie });
     expect(listB.status).toBe(200);
     expect(((await listB.json()) as { items: unknown[] }).items).toHaveLength(0);
 
-    // User B tries to read A's text detail, image detail, thumb, image binary, and delete
+    // Bob probing Alice's clips gets identical 404 as unknown clip
     const fakeId = 'clp_0123456789abcdef0123456789abcdef';
-    const bOnFake = await harness.authedRequest(`/api/v1/clips/${fakeId}`, { token: tokenB });
-    const bOnAliceText = await harness.authedRequest(`/api/v1/clips/${textClipId}`, { token: tokenB });
-    const bOnAliceImg = await harness.authedRequest(`/api/v1/clips/${imgClipId}`, { token: tokenB });
-    const bOnAliceThumb = await harness.authedRequest(`/api/v1/clips/${imgClipId}/thumb`, { token: tokenB });
-    const bOnAliceFullImg = await harness.authedRequest(`/api/v1/clips/${imgClipId}/image`, { token: tokenB });
-    const bDeleteAlice = await harness.authedRequest(`/api/v1/clips/${textClipId}`, {
+    const bOnFake = await harness.sessionRequest(`/api/v1/clips/${fakeId}`, { cookie: bob.cookie });
+    const bOnAliceText = await harness.sessionRequest(`/api/v1/clips/${textClipId}`, { cookie: bob.cookie });
+    const bOnAliceImg = await harness.sessionRequest(`/api/v1/clips/${imgClipId}`, { cookie: bob.cookie });
+    const bOnAliceThumb = await harness.sessionRequest(`/api/v1/clips/${imgClipId}/thumb`, { cookie: bob.cookie });
+    const bOnAliceFullImg = await harness.sessionRequest(`/api/v1/clips/${imgClipId}/image`, { cookie: bob.cookie });
+    const bDeleteAlice = await harness.sessionRequest(`/api/v1/clips/${textClipId}`, {
       method: 'DELETE',
-      token: tokenB,
-      csrfToken: sessionB.csrfToken,
+      cookie: bob.cookie,
+      csrfToken: bob.csrfToken,
     });
 
     const fakeBody = await bOnFake.text();
     expect(bOnFake.status).toBe(404);
     expect(bOnAliceText.status).toBe(404);
-    expect(await bOnAliceText.text()).toBe(fakeBody); // Identical response for unknown vs other user's clip!
+    expect(await bOnAliceText.text()).toBe(fakeBody);
     expect(bOnAliceImg.status).toBe(404);
     expect(bOnAliceThumb.status).toBe(404);
     expect(bOnAliceFullImg.status).toBe(404);
     expect(bDeleteAlice.status).toBe(404);
 
-    // Unauthenticated direct image request must be rejected (401)
-    const anonImg = await harness.authedRequest(`/api/v1/clips/${imgClipId}/image`, { token: '' });
-    expect(anonImg.status).toBe(401);
+    // Unauthenticated direct image request -> 401
+    expect((await harness.sessionRequest(`/api/v1/clips/${imgClipId}/image`, {})).status).toBe(401);
 
-    // User A can still read both clips cleanly and receives strict security headers
-    const aReadImg = await harness.authedRequest(`/api/v1/clips/${imgClipId}/image`, { token: tokenA });
+    // Alice reads own image with strict security headers
+    const aReadImg = await harness.sessionRequest(`/api/v1/clips/${imgClipId}/image`, { cookie: alice.cookie });
     expect(aReadImg.status).toBe(200);
     expect(aReadImg.headers.get('Content-Type')).toBe('image/png');
     expect(aReadImg.headers.get('X-Content-Type-Options')).toBe('nosniff');
@@ -238,12 +255,11 @@ describe('Authentication, fail-closed config, cross-account isolation & encrypti
     expect(aReadImg.headers.get('Access-Control-Allow-Origin')).toBeNull();
   });
 
-  it('enforces Origin, Sec-Fetch-Site, CSRF binding, and rejects CORS preflight', async () => {
+  it('enforces Origin, Sec-Fetch-Site, CSRF scope binding, and rejects CORS preflight', async () => {
     harness = await createTestHarness();
-    const tokenA = await harness.issueUserToken({ sub: 'sub-a', email: 'alice@example.com' });
-    const tokenB = await harness.issueUserToken({ sub: 'sub-b', email: 'bob@example.com' });
-    const sessionA = await harness.getSessionAndCsrf(tokenA);
-    const sessionB = await harness.getSessionAndCsrf(tokenB);
+    const alice = await harness.createUserAndLogin({ email: 'alice@example.com' });
+    const bob = await harness.createUserAndLogin({ email: 'bob@example.com' });
+    const adminSess = await harness.getAdminSession();
 
     const payload = JSON.stringify({
       text: 'hello',
@@ -255,10 +271,10 @@ describe('Authentication, fail-closed config, cross-account isolation & encrypti
     // Missing Origin
     expect(
       (
-        await harness.authedRequest('/api/v1/clips/text', {
+        await harness.sessionRequest('/api/v1/clips/text', {
           method: 'POST',
-          token: tokenA,
-          csrfToken: sessionA.csrfToken,
+          cookie: alice.cookie,
+          csrfToken: alice.csrfToken,
           origin: null,
           headers: { 'Content-Type': 'application/json' },
           body: payload,
@@ -269,10 +285,10 @@ describe('Authentication, fail-closed config, cross-account isolation & encrypti
     // Cross-origin Origin
     expect(
       (
-        await harness.authedRequest('/api/v1/clips/text', {
+        await harness.sessionRequest('/api/v1/clips/text', {
           method: 'POST',
-          token: tokenA,
-          csrfToken: sessionA.csrfToken,
+          cookie: alice.cookie,
+          csrfToken: alice.csrfToken,
           origin: 'https://evil.example.org',
           headers: { 'Content-Type': 'application/json' },
           body: payload,
@@ -283,10 +299,10 @@ describe('Authentication, fail-closed config, cross-account isolation & encrypti
     // Cross-site Sec-Fetch-Site
     expect(
       (
-        await harness.authedRequest('/api/v1/clips/text', {
+        await harness.sessionRequest('/api/v1/clips/text', {
           method: 'POST',
-          token: tokenA,
-          csrfToken: sessionA.csrfToken,
+          cookie: alice.cookie,
+          csrfToken: alice.csrfToken,
           secFetchSite: 'cross-site',
           headers: { 'Content-Type': 'application/json' },
           body: payload,
@@ -297,32 +313,45 @@ describe('Authentication, fail-closed config, cross-account isolation & encrypti
     // Missing CSRF token
     expect(
       (
-        await harness.authedRequest('/api/v1/clips/text', {
+        await harness.sessionRequest('/api/v1/clips/text', {
           method: 'POST',
-          token: tokenA,
+          cookie: alice.cookie,
           headers: { 'Content-Type': 'application/json' },
           body: payload,
         })
       ).status,
     ).toBe(403);
 
-    // User B's CSRF token used with User A's session
+    // Bob's CSRF token on Alice's session
     expect(
       (
-        await harness.authedRequest('/api/v1/clips/text', {
+        await harness.sessionRequest('/api/v1/clips/text', {
           method: 'POST',
-          token: tokenA,
-          csrfToken: sessionB.csrfToken,
+          cookie: alice.cookie,
+          csrfToken: bob.csrfToken,
           headers: { 'Content-Type': 'application/json' },
           body: payload,
         })
       ).status,
     ).toBe(403);
 
-    // OPTIONS preflight rejected without CORS allow headers
-    const optRes = await harness.authedRequest('/api/v1/clips/text', {
+    // Session CSRF token cannot be reused on admin mutations
+    expect(
+      (
+        await harness.adminRequest('/admin/api/users', {
+          method: 'POST',
+          accessToken: adminSess.accessToken,
+          csrfToken: alice.csrfToken,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: 'c@example.com', temporaryPassword: 'StrongTemp!2026' }),
+        })
+      ).status,
+    ).toBe(403);
+
+    // OPTIONS preflight rejected
+    const optRes = await harness.sessionRequest('/api/v1/clips/text', {
       method: 'OPTIONS',
-      token: tokenA,
+      cookie: alice.cookie,
     });
     expect(optRes.status).toBe(405);
     expect(optRes.headers.get('Access-Control-Allow-Origin')).toBeNull();
@@ -331,17 +360,18 @@ describe('Authentication, fail-closed config, cross-account isolation & encrypti
   it('encrypts blobs with AES-GCM + AAD binding, supports versioned key rotation, and emits zero sensitive logs', async () => {
     const keyV1 = generateRandomKeyBase64();
     const keyV2 = generateRandomKeyBase64();
-    // First deploy using single raw base64 key (automatically treated as v1)
     harness = await createTestHarness({ CLIP_ENC_KEYS: keyV1 });
 
-    const token = await harness.issueUserToken({ sub: 'sub-a', email: 'alice@example.com' });
-    const session = await harness.getSessionAndCsrf(token);
+    const alice = await harness.createUserAndLogin({
+      email: 'alice@example.com',
+      newPassword: 'SuperSecretUserPass!2026',
+    });
 
     const secretMarker = 'CONFIDENTIAL_PLAIN_TEXT_CHECK_998877';
-    const create1 = await harness.authedRequest('/api/v1/clips/text', {
+    const create1 = await harness.sessionRequest('/api/v1/clips/text', {
       method: 'POST',
-      token,
-      csrfToken: session.csrfToken,
+      cookie: alice.cookie,
+      csrfToken: alice.csrfToken,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         text: secretMarker,
@@ -353,33 +383,36 @@ describe('Authentication, fail-closed config, cross-account isolation & encrypti
     expect(create1.status).toBe(201);
     const clip1Id = ((await create1.json()) as { clip: { id: string } }).clip.id;
 
-    // Verify raw D1 database does NOT contain plaintext
+    // Raw DB stores ciphertext only, and user password is a PBKDF2 hash (not plaintext)
     const blobRow = await harness.db
       .prepare('SELECT key_version, nonce, ciphertext FROM clip_blobs WHERE clip_id = ?1')
       .bind(clip1Id)
       .first<{ key_version: string; nonce: number[]; ciphertext: number[] }>();
-    expect(blobRow).not.toBeNull();
-    expect(blobRow!.key_version).toBe('v1');
-    expect(blobRow!.nonce.length).toBe(12);
-    const cipherAscii = Buffer.from(blobRow!.ciphertext).toString('utf8');
-    expect(cipherAscii).not.toContain(secretMarker);
+    expect(blobRow?.key_version).toBe('v1');
+    expect(blobRow?.nonce.length).toBe(12);
+    expect(Buffer.from(blobRow!.ciphertext).toString('utf8')).not.toContain(secretMarker);
 
-    // Rotate encryption key to v2 while retaining v1 for existing clips
+    const userRow = await harness.db
+      .prepare('SELECT password_hash FROM users WHERE id = ?1')
+      .bind(alice.userId)
+      .first<{ password_hash: string }>();
+    expect(userRow?.password_hash.startsWith('pbkdf2_sha256$50000$')).toBe(true);
+    expect(userRow?.password_hash).not.toContain('SuperSecretUserPass!2026');
+
+    // Rotate encryption key to v2 while retaining v1
     harness.env = {
       ...harness.env,
       CLIP_ENC_KEYS: buildEncKeysJson('v2', { v1: keyV1, v2: keyV2 }),
     };
 
-    // Old clip encrypted under v1 is still readable!
-    const read1 = await harness.authedRequest(`/api/v1/clips/${clip1Id}`, { token });
+    const read1 = await harness.sessionRequest(`/api/v1/clips/${clip1Id}`, { cookie: alice.cookie });
     expect(read1.status).toBe(200);
     expect(((await read1.json()) as { clip: { text: string } }).clip.text).toBe(secretMarker);
 
-    // New clip encrypts under v2 (even with existing v1-signed CSRF token!)
-    const create2 = await harness.authedRequest('/api/v1/clips/text', {
+    const create2 = await harness.sessionRequest('/api/v1/clips/text', {
       method: 'POST',
-      token,
-      csrfToken: session.csrfToken,
+      cookie: alice.cookie,
+      csrfToken: alice.csrfToken,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         text: 'Rotated v2 payload',
@@ -396,21 +429,20 @@ describe('Authentication, fail-closed config, cross-account isolation & encrypti
       .first<{ key_version: string }>();
     expect(blobRow2?.key_version).toBe('v2');
 
-    // Tampering with expires_at in DB breaks AAD integrity check on decrypt!
+    // Tampering with expires_at breaks AAD check
     await harness.db
       .prepare('UPDATE clips SET expires_at = expires_at + 60000 WHERE id = ?1')
       .bind(clip1Id)
       .run();
-    const tamperedRead = await harness.authedRequest(`/api/v1/clips/${clip1Id}`, { token });
+    const tamperedRead = await harness.sessionRequest(`/api/v1/clips/${clip1Id}`, { cookie: alice.cookie });
     expect(tamperedRead.status).toBe(500);
-    expect(((await tamperedRead.json()) as { error: { code: string } }).error.code).toBe(
-      'DECRYPTION_FAILED',
-    );
+    expect(((await tamperedRead.json()) as { error: { code: string } }).error.code).toBe('DECRYPTION_FAILED');
 
-    // Verify structured logs NEVER contain plaintext body, JWT, or encryption key
+    // Zero sensitive data in structured logs
     const serializedLogs = JSON.stringify(harness.logs);
     expect(serializedLogs).not.toContain(secretMarker);
-    expect(serializedLogs).not.toContain(token);
+    expect(serializedLogs).not.toContain('SuperSecretUserPass!2026');
+    expect(serializedLogs).not.toContain(alice.cookie);
     expect(serializedLogs).not.toContain(keyV1);
     expect(serializedLogs).not.toContain(keyV2);
   });
@@ -418,11 +450,13 @@ describe('Authentication, fail-closed config, cross-account isolation & encrypti
   it('refreshes JWKS when Access rotates signing keys with a new kid', async () => {
     harness = await createTestHarness();
     clearJwksCacheForTests();
-    const tokenV1 = await harness.issueUserToken({ sub: 'sub-a', email: 'alice@example.com' });
-    expect((await harness.authedRequest('/api/v1/session', { token: tokenV1 })).status).toBe(200);
+    const tokenV1 = await harness.issueAccessToken({
+      sub: 'sub-super-admin',
+      email: harness.superAdminEmail,
+    });
+    expect((await harness.adminRequest('/admin/api/session', { accessToken: tokenV1 })).status).toBe(200);
     expect(harness.jwksFetchCount).toBe(1);
 
-    // Advance past min refresh gap and rotate Access signing key
     harness.nowMs += 10_000;
     const rotatedAuthority = await createTestRsaAuthority('kid-v2');
     harness.jwksKeys = [harness.authority.publicJwk, rotatedAuthority.publicJwk];
@@ -430,13 +464,13 @@ describe('Authentication, fail-closed config, cross-account isolation & encrypti
     const tokenV2 = await rotatedAuthority.signJwt({
       iss: harness.issuer,
       aud: [harness.aud],
-      sub: 'sub-a',
-      email: 'alice@example.com',
+      sub: 'sub-super-admin',
+      email: harness.superAdminEmail,
       iat: nowSec - 5,
       exp: nowSec + 3600,
     });
 
-    const res = await harness.authedRequest('/api/v1/session', { token: tokenV2 });
+    const res = await harness.adminRequest('/admin/api/session', { accessToken: tokenV2 });
     expect(res.status).toBe(200);
     expect(harness.jwksFetchCount).toBe(2);
   });

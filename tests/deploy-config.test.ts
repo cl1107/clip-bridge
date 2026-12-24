@@ -2,25 +2,28 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import yaml from 'js-yaml';
 import { describe, expect, it } from 'vitest';
-import { applyMigrationSql, createTestHarness } from './helpers/testEnv';
+import { MIGRATION_0001_SQL, applyMigrationSql, createTestHarness } from './helpers/testEnv';
 
 describe('Public repo hygiene, Deploy to Cloudflare config, and migration idempotency', () => {
   const root = process.cwd();
 
-  it('keeps wrangler.jsonc free of account-specific IDs and fail-closed by default', () => {
+  it('keeps wrangler.jsonc free of account-specific IDs, protects /admin/api/*, and fails closed by default', () => {
     const raw = readFileSync(resolve(root, 'wrangler.jsonc'), 'utf8');
     const config = JSON.parse(raw) as {
       workers_dev: boolean;
       preview_urls: boolean;
+      assets: { run_worker_first: string[] };
       d1_databases: Array<{ binding: string; database_name: string; database_id?: string; migrations_dir?: string }>;
       triggers: { crons: string[] };
       observability: { enabled: boolean };
-      keep_vars: boolean; vars?: Record<string, string>;
+      keep_vars: boolean;
+      vars?: Record<string, string>;
     };
 
     expect(config.workers_dev).toBe(false);
     expect(config.preview_urls).toBe(false);
     expect(config.observability.enabled).toBe(false);
+    expect(config.assets.run_worker_first).toEqual(['/api/*', '/admin/api/*']);
     expect(config.d1_databases).toHaveLength(1);
     expect(config.d1_databases[0]!.binding).toBe('DB');
     expect(config.d1_databases[0]!.database_id).toBeUndefined();
@@ -41,6 +44,7 @@ describe('Public repo hygiene, Deploy to Cloudflare config, and migration idempo
     expect(pkg.scripts['deploy']).toContain('wrangler deploy');
     expect(pkg.cloudflare?.bindings?.['DB']).toBeDefined();
     expect(pkg.cloudflare?.bindings?.['ACCESS_AUD']).toBeDefined();
+    expect(pkg.cloudflare?.bindings?.['SUPER_ADMIN_EMAIL']).toBeDefined();
     expect(pkg.cloudflare?.bindings?.['CLIP_ENC_KEYS']).toBeDefined();
   });
 
@@ -58,7 +62,7 @@ describe('Public repo hygiene, Deploy to Cloudflare config, and migration idempo
     expect(lockHeader).toBe("lockfileVersion: '9.0'");
   });
 
-  it('includes official Deploy to Cloudflare button in README and zero real credentials or personal paths', () => {
+  it('includes official Deploy to Cloudflare button and multi-user cutover docs in README with zero real secrets or personal paths', () => {
     const readme = readFileSync(resolve(root, 'README.md'), 'utf8');
     const devVarsExample = readFileSync(resolve(root, '.dev.vars.example'), 'utf8');
 
@@ -66,18 +70,19 @@ describe('Public repo hygiene, Deploy to Cloudflare config, and migration idempo
       '[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/cl1107/clip-bridge)',
     );
     expect(readme).toContain('pnpm run deploy');
+    expect(readme).toContain('SUPER_ADMIN_EMAIL');
+    expect(readme).toContain('/admin');
     expect(readme).not.toContain('/Users/');
     expect(readme).not.toMatch(/AKIA[0-9A-Z]{16}/);
     expect(devVarsExample).toMatch(/^ACCESS_AUD=$/m);
+    expect(devVarsExample).toMatch(/^SUPER_ADMIN_EMAIL=$/m);
     expect(devVarsExample).toMatch(/^CLIP_ENC_KEYS=$/m);
   });
 
-  it('re-applies migrations/0001_init.sql idempotently on an existing D1 database', async () => {
+  it('re-applies migrations/0001_init.sql idempotently on an existing migrated D1 database', async () => {
     const harness = await createTestHarness();
     try {
-      const migrationSql = readFileSync(resolve(root, 'migrations/0001_init.sql'), 'utf8');
-      // Re-apply a second time directly on top of migrated DB
-      await applyMigrationSql(harness.db, migrationSql);
+      await applyMigrationSql(harness.db, MIGRATION_0001_SQL);
       const stats = await harness.db.prepare('SELECT COUNT(*) AS cnt FROM site_stats').first<{ cnt: number }>();
       expect(stats?.cnt).toBe(1);
     } finally {

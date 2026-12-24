@@ -1,7 +1,7 @@
 import type { ApiErrorBody } from '../shared/types';
 import type { RuntimeConfig } from './config';
-import type { KeyRing } from './crypto';
-import { AppError, type SafeLogEntry, type VerifiedIdentity } from './types';
+import type { CsrfBinding, KeyRing } from './crypto';
+import { AppError, type SafeLogEntry } from './types';
 
 export function applyApiSecurityHeaders(headers: Headers): Headers {
   headers.set('X-Content-Type-Options', 'nosniff');
@@ -59,41 +59,63 @@ export function validateRequestOrigin(request: Request, config: RuntimeConfig): 
   return requestOrigin;
 }
 
+export function enforceMutationOrigin(request: Request, expectedOrigin: string): void {
+  const originHeader = request.headers.get('Origin')?.trim() ?? '';
+  if (originHeader !== expectedOrigin) {
+    throw new AppError(403, 'ORIGIN_REQUIRED', '写操作缺少有效的同源 Origin 头。');
+  }
+
+  const secFetchSite = request.headers.get('Sec-Fetch-Site')?.trim().toLowerCase();
+  if (secFetchSite && secFetchSite !== 'same-origin') {
+    throw new AppError(403, 'CROSS_SITE_FORBIDDEN', '写操作仅允许同源页面发起。');
+  }
+}
+
 export async function enforceMutationSecurity(params: {
   readonly request: Request;
   readonly expectedOrigin: string;
   readonly keyRing: KeyRing;
-  readonly userId: string;
-  readonly identity: VerifiedIdentity;
+  readonly csrfBinding: CsrfBinding;
 }): Promise<void> {
-  const originHeader = params.request.headers.get('Origin')?.trim() ?? '';
-  if (originHeader !== params.expectedOrigin) {
-    throw new AppError(403, 'ORIGIN_REQUIRED', '写操作缺少有效的同源 Origin 头。');
-  }
-
-  const secFetchSite = params.request.headers.get('Sec-Fetch-Site')?.trim().toLowerCase();
-  if (secFetchSite && secFetchSite !== 'same-origin') {
-    throw new AppError(403, 'CROSS_SITE_FORBIDDEN', '写操作仅允许同源页面发起。');
-  }
+  enforceMutationOrigin(params.request, params.expectedOrigin);
 
   const csrfToken = params.request.headers.get('X-CSRF-Token')?.trim() ?? '';
   if (csrfToken === '') {
     throw new AppError(403, 'CSRF_TOKEN_MISSING', '缺少 CSRF 校验令牌，请刷新页面后重试。');
   }
 
-  const valid = await params.keyRing.verifyCsrfToken({
-    token: csrfToken,
-    userId: params.userId,
-    subject: params.identity.subject,
-    tokenIat: params.identity.tokenIat,
-  });
-
+  const valid = await params.keyRing.verifyCsrfToken(csrfToken, params.csrfBinding);
   if (!valid) {
     throw new AppError(403, 'CSRF_TOKEN_INVALID', 'CSRF 校验令牌无效或已失效，请刷新页面。');
   }
 }
 
+export function sanitizeUserAgent(raw: string | null): string {
+  if (!raw || raw.trim() === '') return '未知客户端';
+  const ua = raw.replace(/[\u0000-\u001f\u007f]/g, ' ').trim();
+  const os = /iPhone|iPad|iOS/i.test(ua)
+    ? 'iOS'
+    : /Android/i.test(ua)
+      ? 'Android'
+      : /Mac OS X|Macintosh/i.test(ua)
+        ? 'macOS'
+        : /Windows/i.test(ua)
+          ? 'Windows'
+          : /Linux/i.test(ua)
+            ? 'Linux'
+            : '其他系统';
+  const browser = /Edg\//i.test(ua)
+    ? 'Edge'
+    : /Chrome\//i.test(ua) && !/Chromium/i.test(ua)
+      ? 'Chrome'
+      : /Firefox\//i.test(ua)
+        ? 'Firefox'
+        : /Safari\//i.test(ua) && !/Chrome\//i.test(ua)
+          ? 'Safari'
+          : '浏览器';
+  return `${os} · ${browser}`;
+}
+
 export function defaultSafeLogger(_entry: SafeLogEntry): void {
-  // Intentionally silent by default in production to guarantee zero body/PII logging.
-  // Structured error telemetry can be inspected via tests or safe log sinks when explicitly injected.
+  // Intentionally silent by default in production to guarantee zero body/credential/PII logging.
 }

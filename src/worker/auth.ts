@@ -1,4 +1,4 @@
-import type { RuntimeConfig } from './config';
+import { normalizeEmailStrict, type RuntimeConfig } from './config';
 import { AppError, type JwkKey, type JwksDocument, type VerifiedIdentity } from './types';
 
 const CLOCK_SKEW_SECONDS = 30;
@@ -50,7 +50,7 @@ function decodeJwtJsonPart(part: string): Record<string, unknown> | null {
   }
 }
 
-function extractCookieValue(cookieHeader: string | null, name: string): string | null {
+export function extractCookieValue(cookieHeader: string | null, name: string): string | null {
   if (!cookieHeader) return null;
   const parts = cookieHeader.split(';');
   for (const part of parts) {
@@ -64,6 +64,40 @@ function extractCookieValue(cookieHeader: string | null, name: string): string |
     }
   }
   return null;
+}
+
+export function getSessionCookieName(appOrigin: string): string {
+  return appOrigin.startsWith('https://') ? '__Host-cb_session' : 'cb_session';
+}
+
+export function extractSessionToken(request: Request, appOrigin: string): string | null {
+  const cookieName = getSessionCookieName(appOrigin);
+  return extractCookieValue(request.headers.get('Cookie'), cookieName);
+}
+
+export function buildSessionSetCookie(params: {
+  readonly token: string;
+  readonly appOrigin: string;
+  readonly maxAgeSeconds: number;
+}): string {
+  const isHttps = params.appOrigin.startsWith('https://');
+  const cookieName = getSessionCookieName(params.appOrigin);
+  const maxAge = Math.max(0, Math.floor(params.maxAgeSeconds));
+  const attrs = [
+    `${cookieName}=${params.token}`,
+    'Path=/',
+    `Max-Age=${maxAge}`,
+    'HttpOnly',
+    'SameSite=Lax',
+  ];
+  if (isHttps) {
+    attrs.push('Secure');
+  }
+  return attrs.join('; ');
+}
+
+export function buildSessionClearCookie(appOrigin: string): string {
+  return buildSessionSetCookie({ token: '', appOrigin, maxAgeSeconds: 0 });
 }
 
 export function extractAccessJwt(request: Request): string | null {
@@ -141,7 +175,6 @@ async function getVerifyKey(params: {
     if (existing) {
       return existing;
     }
-    // Avoid hammering JWKS on repeated unknown kid attacks
     if (params.nowMs - cached.fetchedAt < JWKS_MIN_REFRESH_GAP_MS) {
       return null;
     }
@@ -166,16 +199,8 @@ function audienceMatches(audClaim: unknown, expectedAud: string): boolean {
   return false;
 }
 
-function normalizeEmail(raw: unknown): string | null {
-  if (typeof raw !== 'string') return null;
-  const email = raw.trim().toLowerCase();
-  if (email.length < 3 || email.length > 320 || !email.includes('@')) {
-    return null;
-  }
-  return email;
-}
-
-export async function authenticateRequest(params: {
+// Strict cryptographic verification of Cloudflare Access RS256 JWT for super-admin routes
+export async function authenticateAccessAdmin(params: {
   readonly request: Request;
   readonly config: RuntimeConfig;
   readonly nowMs: number;
@@ -183,12 +208,16 @@ export async function authenticateRequest(params: {
 }): Promise<VerifiedIdentity> {
   const token = extractAccessJwt(params.request);
   if (!token) {
-    throw new AppError(401, 'AUTH_REQUIRED', '登录态缺失或已过期，请通过 Cloudflare Access 重新登录。');
+    throw new AppError(
+      401,
+      'ADMIN_ACCESS_REQUIRED',
+      '管理入口需要通过 Cloudflare Access 邮箱验证码完成身份验证。',
+    );
   }
 
   const segments = token.split('.');
   if (segments.length !== 3) {
-    throw new AppError(401, 'AUTH_TOKEN_INVALID', '身份令牌格式无效。');
+    throw new AppError(401, 'AUTH_TOKEN_INVALID', 'Access 身份令牌格式无效。');
   }
 
   const [headerPart, payloadPart, signaturePart] = segments as [string, string, string];
@@ -197,41 +226,48 @@ export async function authenticateRequest(params: {
   const signatureBytes = decodeBase64UrlBytes(signaturePart);
 
   if (!header || !payload || !signatureBytes || signatureBytes.byteLength === 0) {
-    throw new AppError(401, 'AUTH_TOKEN_INVALID', '身份令牌解析失败。');
+    throw new AppError(401, 'AUTH_TOKEN_INVALID', 'Access 身份令牌解析失败。');
   }
 
-  if (header['alg'] !== 'RS256' || typeof header['kid'] !== 'string' || header['kid'].trim() === '') {
-    throw new AppError(401, 'AUTH_ALG_UNSUPPORTED', '身份令牌签名算法不受支持。');
+  if (
+    header['alg'] !== 'RS256' ||
+    typeof header['kid'] !== 'string' ||
+    header['kid'].trim() === ''
+  ) {
+    throw new AppError(401, 'AUTH_ALG_UNSUPPORTED', 'Access 身份令牌签名算法不受支持。');
   }
 
   const iss = typeof payload['iss'] === 'string' ? payload['iss'].replace(/\/+$/, '') : '';
   if (iss !== params.config.accessIssuer) {
-    throw new AppError(401, 'AUTH_ISSUER_MISMATCH', '身份令牌签发者不匹配。');
+    throw new AppError(401, 'AUTH_ISSUER_MISMATCH', 'Access 身份令牌签发者不匹配。');
   }
 
   if (!audienceMatches(payload['aud'], params.config.accessAud)) {
-    throw new AppError(401, 'AUTH_AUDIENCE_MISMATCH', '身份令牌受众不匹配。');
+    throw new AppError(401, 'AUTH_AUDIENCE_MISMATCH', 'Access 身份令牌受众不匹配。');
   }
 
   const nowSec = Math.floor(params.nowMs / 1000);
-  const exp = typeof payload['exp'] === 'number' && Number.isFinite(payload['exp']) ? payload['exp'] : null;
-  const iat = typeof payload['iat'] === 'number' && Number.isFinite(payload['iat']) ? payload['iat'] : null;
-  const nbf = typeof payload['nbf'] === 'number' && Number.isFinite(payload['nbf']) ? payload['nbf'] : null;
+  const exp =
+    typeof payload['exp'] === 'number' && Number.isFinite(payload['exp']) ? payload['exp'] : null;
+  const iat =
+    typeof payload['iat'] === 'number' && Number.isFinite(payload['iat']) ? payload['iat'] : null;
+  const nbf =
+    typeof payload['nbf'] === 'number' && Number.isFinite(payload['nbf']) ? payload['nbf'] : null;
 
   if (exp === null || exp <= nowSec - CLOCK_SKEW_SECONDS) {
-    throw new AppError(401, 'AUTH_TOKEN_EXPIRED', '登录会话已过期，请重新登录。');
+    throw new AppError(401, 'AUTH_TOKEN_EXPIRED', 'Cloudflare Access 登录会话已过期，请重新验证。');
   }
   if (nbf !== null && nbf > nowSec + CLOCK_SKEW_SECONDS) {
-    throw new AppError(401, 'AUTH_TOKEN_NOT_ACTIVE', '身份令牌尚未生效。');
+    throw new AppError(401, 'AUTH_TOKEN_NOT_ACTIVE', 'Access 身份令牌尚未生效。');
   }
   if (iat === null || iat > nowSec + CLOCK_SKEW_SECONDS) {
-    throw new AppError(401, 'AUTH_TOKEN_INVALID', '身份令牌签发时间无效。');
+    throw new AppError(401, 'AUTH_TOKEN_INVALID', 'Access 身份令牌签发时间无效。');
   }
 
   const sub = typeof payload['sub'] === 'string' ? payload['sub'].trim() : '';
-  const email = normalizeEmail(payload['email']);
+  const email = normalizeEmailStrict(payload['email']);
   if (sub === '' || !email) {
-    throw new AppError(401, 'AUTH_IDENTITY_INCOMPLETE', '身份令牌缺少必需的用户标识或邮箱。');
+    throw new AppError(401, 'AUTH_IDENTITY_INCOMPLETE', 'Access 身份令牌缺少必需的主体标识或邮箱。');
   }
 
   const verifyKey = await getVerifyKey({
@@ -242,7 +278,7 @@ export async function authenticateRequest(params: {
   });
 
   if (!verifyKey) {
-    throw new AppError(401, 'AUTH_KEY_UNKNOWN', '身份令牌签名密钥无法验证。');
+    throw new AppError(401, 'AUTH_KEY_UNKNOWN', 'Access 身份令牌签名密钥无法验证。');
   }
 
   const signingInput = textEncoder.encode(`${headerPart}.${payloadPart}`);
@@ -253,11 +289,11 @@ export async function authenticateRequest(params: {
     signingInput,
   );
   if (!signatureValid) {
-    throw new AppError(401, 'AUTH_SIGNATURE_INVALID', '身份令牌签名校验失败。');
+    throw new AppError(401, 'AUTH_SIGNATURE_INVALID', 'Access 身份令牌签名校验失败。');
   }
 
-  if (params.config.allowedEmails && !params.config.allowedEmails.has(email)) {
-    throw new AppError(403, 'AUTH_EMAIL_FORBIDDEN', '当前邮箱不在允许访问白名单内。');
+  if (email !== params.config.superAdminEmail) {
+    throw new AppError(403, 'ADMIN_FORBIDDEN', '仅限唯一超级管理员访问管理入口。');
   }
 
   return {

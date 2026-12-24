@@ -5,7 +5,8 @@ import { clearJwksCacheForTests } from '../../src/worker/auth';
 import { createApp } from '../../src/worker/app';
 import type { Env, JwkKey, JwksDocument, SafeLogEntry } from '../../src/worker/types';
 
-const MIGRATION_SQL = readFileSync(resolve(process.cwd(), 'migrations/0001_init.sql'), 'utf8');
+export const MIGRATION_0001_SQL = readFileSync(resolve(process.cwd(), 'migrations/0001_init.sql'), 'utf8');
+export const MIGRATION_0002_SQL = readFileSync(resolve(process.cwd(), 'migrations/0002_multi_user.sql'), 'utf8');
 
 function base64UrlEncode(bytes: Uint8Array): string {
   return Buffer.from(bytes)
@@ -17,6 +18,12 @@ function base64UrlEncode(bytes: Uint8Array): string {
 
 function base64UrlJson(obj: unknown): string {
   return base64UrlEncode(new TextEncoder().encode(JSON.stringify(obj)));
+}
+
+export function extractSetCookiePair(response: Response): string {
+  const raw = response.headers.get('Set-Cookie');
+  if (!raw) return '';
+  return raw.split(';')[0]?.trim() ?? '';
 }
 
 export interface TestRsaIdentityAuthority {
@@ -69,6 +76,14 @@ export function buildEncKeysJson(current: string, keys: Record<string, string>):
   return JSON.stringify({ current, keys });
 }
 
+export interface AuthedUserContext {
+  readonly userId: string;
+  readonly email: string;
+  readonly cookie: string;
+  readonly csrfToken: string;
+  readonly sessionId: string;
+}
+
 export interface TestHarness {
   readonly mf: Miniflare;
   readonly db: D1Database;
@@ -76,6 +91,7 @@ export interface TestHarness {
   readonly teamDomain: string;
   readonly issuer: string;
   readonly aud: string;
+  readonly superAdminEmail: string;
   readonly logs: SafeLogEntry[];
   readonly authority: TestRsaIdentityAuthority;
   readonly app: ReturnType<typeof createApp>;
@@ -84,13 +100,22 @@ export interface TestHarness {
   dbSizeOverrideBytes: number | null;
   jwksKeys: JwkKey[];
   jwksFetchCount: number;
-  issueUserToken(user: { sub: string; email: string; iat?: number; exp?: number }): Promise<string>;
-  getSessionAndCsrf(token: string): Promise<{ csrfToken: string; userId: string; status: number }>;
-  authedRequest(
+  issueAccessToken(user: { sub: string; email: string; iat?: number; exp?: number }): Promise<string>;
+  getAdminSession(accessToken?: string): Promise<{ csrfToken: string; adminId: string; accessToken: string; status: number }>;
+  bootstrapAdminAndLogin(password?: string): Promise<AuthedUserContext & { adminCsrf: string; accessToken: string }>;
+  createUserAndLogin(opts: {
+    email: string;
+    tempPassword?: string;
+    newPassword?: string;
+    deviceAlias?: string;
+    maxItems?: number;
+    maxBytes?: number;
+  }): Promise<AuthedUserContext>;
+  adminRequest(
     path: string,
     opts: {
       method?: string;
-      token: string;
+      accessToken: string;
       csrfToken?: string;
       origin?: string | null;
       secFetchSite?: string | null;
@@ -100,10 +125,28 @@ export interface TestHarness {
       urlOriginOverride?: string;
     },
   ): Promise<Response>;
+  sessionRequest(
+    path: string,
+    opts: {
+      method?: string;
+      cookie?: string;
+      csrfToken?: string;
+      origin?: string | null;
+      secFetchSite?: string | null;
+      activity?: 'interactive' | 'background' | null;
+      headers?: Record<string, string>;
+      body?: BodyInit | null;
+      envOverride?: Partial<Env>;
+      urlOriginOverride?: string;
+    },
+  ): Promise<Response>;
   dispose(): Promise<void>;
 }
 
-export async function createTestHarness(envOverrides: Partial<Env> = {}): Promise<TestHarness> {
+export async function createTestHarness(
+  envOverrides: Partial<Env> = {},
+  options: { readonly applyV2Migration?: boolean } = {},
+): Promise<TestHarness> {
   clearJwksCacheForTests();
   const mf = new Miniflare({
     modules: true,
@@ -112,14 +155,17 @@ export async function createTestHarness(envOverrides: Partial<Env> = {}): Promis
   });
 
   const db = (await mf.getD1Database('DB')) as unknown as D1Database;
-  // Apply idempotent schema cleanly via raw SQLite statements
-  await applyMigrationSql(db, MIGRATION_SQL);
+  await applyMigrationSql(db, MIGRATION_0001_SQL);
+  if (options.applyV2Migration !== false) {
+    await applyMigrationSql(db, MIGRATION_0002_SQL);
+  }
 
   const authority = await createTestRsaAuthority('kid-v1');
   const origin = 'https://clip.example.com';
   const teamDomain = 'example-team.cloudflareaccess.com';
   const issuer = `https://${teamDomain}`;
   const aud = 'test-aud-tag-1234567890abcdef';
+  const superAdminEmail = 'owner@example.com';
   const encKey = generateRandomKeyBase64();
 
   const state = {
@@ -146,6 +192,7 @@ export async function createTestHarness(envOverrides: Partial<Env> = {}): Promis
     APP_ORIGIN: origin,
     ACCESS_TEAM_DOMAIN: teamDomain,
     ACCESS_AUD: aud,
+    SUPER_ADMIN_EMAIL: superAdminEmail,
     CLIP_ENC_KEYS: buildEncKeysJson('v1', { v1: encKey }),
     ...envOverrides,
   };
@@ -157,6 +204,7 @@ export async function createTestHarness(envOverrides: Partial<Env> = {}): Promis
     teamDomain,
     issuer,
     aud,
+    superAdminEmail,
     logs,
     authority,
     app,
@@ -182,7 +230,7 @@ export async function createTestHarness(envOverrides: Partial<Env> = {}): Promis
     get jwksFetchCount() {
       return state.jwksFetchCount;
     },
-    async issueUserToken(user) {
+    async issueAccessToken(user) {
       const nowSec = Math.floor(state.nowMs / 1000);
       return authority.signJwt({
         iss: issuer,
@@ -193,26 +241,119 @@ export async function createTestHarness(envOverrides: Partial<Env> = {}): Promis
         exp: user.exp ?? nowSec + 3600,
       });
     },
-    async getSessionAndCsrf(token) {
-      const res = await app.fetch(
-        new Request(`${origin}/api/v1/session`, {
-          method: 'GET',
-          headers: { 'Cf-Access-Jwt-Assertion': token },
-        }),
-        harness.env,
-      );
+    async getAdminSession(providedToken) {
+      const accessToken =
+        providedToken ??
+        (await harness.issueAccessToken({ sub: 'sub-super-admin', email: superAdminEmail }));
+      const res = await harness.adminRequest('/admin/api/session', { accessToken });
       if (!res.ok) {
-        return { csrfToken: '', userId: '', status: res.status };
+        return { csrfToken: '', adminId: '', accessToken, status: res.status };
       }
-      const data = (await res.json()) as { csrfToken: string; user: { id: string } };
-      return { csrfToken: data.csrfToken, userId: data.user.id, status: res.status };
+      const data = (await res.json()) as { csrfToken: string; admin: { id: string } };
+      return { csrfToken: data.csrfToken, adminId: data.admin.id, accessToken, status: res.status };
     },
-    async authedRequest(path, opts) {
+    async bootstrapAdminAndLogin(password = 'AdminPass!2026Strong') {
+      const adminSess = await harness.getAdminSession();
+      const recoverRes = await harness.adminRequest('/admin/api/recovery/password', {
+        method: 'POST',
+        accessToken: adminSess.accessToken,
+        csrfToken: adminSess.csrfToken,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          newPassword: password,
+          deviceAlias: 'Admin-Mac',
+          signInToPersonalSpace: true,
+        }),
+      });
+      if (!recoverRes.ok) {
+        throw new Error(`bootstrapAdminAndLogin failed: ${recoverRes.status} ${await recoverRes.text()}`);
+      }
+      const cookie = extractSetCookiePair(recoverRes);
+      const sessRes = await harness.sessionRequest('/api/v1/session', { cookie });
+      const sessData = (await sessRes.json()) as {
+        user: { id: string; email: string };
+        session: { id: string };
+        csrfToken: string;
+      };
+      return {
+        userId: sessData.user.id,
+        email: sessData.user.email,
+        cookie,
+        csrfToken: sessData.csrfToken,
+        sessionId: sessData.session.id,
+        adminCsrf: adminSess.csrfToken,
+        accessToken: adminSess.accessToken,
+      };
+    },
+    async createUserAndLogin(opts) {
+      const adminSess = await harness.getAdminSession();
+      const tempPassword = opts.tempPassword ?? 'TempPass!2026Initial';
+      const newPassword = opts.newPassword ?? 'UserPass!2026Changed';
+
+      const createRes = await harness.adminRequest('/admin/api/users', {
+        method: 'POST',
+        accessToken: adminSess.accessToken,
+        csrfToken: adminSess.csrfToken,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: opts.email,
+          temporaryPassword: tempPassword,
+          ...(opts.maxItems !== undefined ? { maxItems: opts.maxItems } : {}),
+          ...(opts.maxBytes !== undefined ? { maxBytes: opts.maxBytes } : {}),
+        }),
+      });
+      if (!createRes.ok) {
+        throw new Error(`createUser failed: ${createRes.status} ${await createRes.text()}`);
+      }
+
+      const loginRes = await harness.sessionRequest('/api/v1/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: opts.email,
+          password: tempPassword,
+          deviceAlias: opts.deviceAlias ?? 'Test-Device',
+        }),
+      });
+      if (!loginRes.ok) {
+        throw new Error(`login failed: ${loginRes.status} ${await loginRes.text()}`);
+      }
+      const initCookie = extractSetCookiePair(loginRes);
+      const initData = (await loginRes.json()) as { csrfToken: string };
+
+      const changeRes = await harness.sessionRequest('/api/v1/auth/change-password', {
+        method: 'POST',
+        cookie: initCookie,
+        csrfToken: initData.csrfToken,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          currentPassword: tempPassword,
+          newPassword,
+        }),
+      });
+      if (!changeRes.ok) {
+        throw new Error(`change-password failed: ${changeRes.status} ${await changeRes.text()}`);
+      }
+      const cookie = extractSetCookiePair(changeRes);
+      const data = (await changeRes.json()) as {
+        user: { id: string; email: string };
+        session: { id: string };
+        csrfToken: string;
+      };
+      return {
+        userId: data.user.id,
+        email: data.user.email,
+        cookie,
+        csrfToken: data.csrfToken,
+        sessionId: data.session.id,
+      };
+    },
+    async adminRequest(path, opts) {
       const method = opts.method ?? 'GET';
       const urlBase = opts.urlOriginOverride ?? origin;
       const headers = new Headers(opts.headers);
-      if (opts.token) {
-        headers.set('Cf-Access-Jwt-Assertion', opts.token);
+      if (opts.accessToken) {
+        headers.set('Cf-Access-Jwt-Assertion', opts.accessToken);
       }
       if (opts.origin !== null) {
         headers.set('Origin', opts.origin ?? origin);
@@ -232,6 +373,34 @@ export async function createTestHarness(envOverrides: Partial<Env> = {}): Promis
       const effectiveEnv: Env = opts.envOverride ? { ...harness.env, ...opts.envOverride } : harness.env;
       return app.fetch(req, effectiveEnv);
     },
+    async sessionRequest(path, opts) {
+      const method = opts.method ?? 'GET';
+      const urlBase = opts.urlOriginOverride ?? origin;
+      const headers = new Headers(opts.headers);
+      if (opts.cookie) {
+        headers.set('Cookie', opts.cookie);
+      }
+      if (opts.origin !== null) {
+        headers.set('Origin', opts.origin ?? origin);
+      }
+      if (opts.secFetchSite !== null) {
+        headers.set('Sec-Fetch-Site', opts.secFetchSite ?? 'same-origin');
+      }
+      if (opts.csrfToken) {
+        headers.set('X-CSRF-Token', opts.csrfToken);
+      }
+      if (opts.activity) {
+        headers.set('X-Clip-Activity', opts.activity);
+      }
+      const init: RequestInit = {
+        method,
+        headers,
+        ...(opts.body !== undefined ? { body: opts.body } : {}),
+      };
+      const req = new Request(`${urlBase}${path}`, init);
+      const effectiveEnv: Env = opts.envOverride ? { ...harness.env, ...opts.envOverride } : harness.env;
+      return app.fetch(req, effectiveEnv);
+    },
     async dispose() {
       await mf.dispose();
     },
@@ -241,7 +410,6 @@ export async function createTestHarness(envOverrides: Partial<Env> = {}): Promis
 }
 
 export async function applyMigrationSql(db: D1Database, sql: string): Promise<void> {
-  // Split SQL statements cleanly, keeping CREATE TRIGGER ... BEGIN ... END; intact
   const statements: string[] = [];
   let current = '';
   let inTrigger = false;
@@ -273,7 +441,7 @@ export async function applyMigrationSql(db: D1Database, sql: string): Promise<vo
   }
 }
 
-// Binary image fixture builders (real headers & structures for testing)
+// Binary image fixture builders
 function crc32(bytes: Uint8Array): number {
   let crc = 0xffffffff;
   for (let i = 0; i < bytes.length; i += 1) {
@@ -302,8 +470,8 @@ export function createTestPng(width: number, height: number, opts?: { animated?:
   const ihdrView = new DataView(ihdrData.buffer);
   ihdrView.setUint32(0, width, false);
   ihdrView.setUint32(4, height, false);
-  ihdrData[8] = 8; // bit depth
-  ihdrData[9] = 6; // RGBA
+  ihdrData[8] = 8;
+  ihdrData[9] = 6;
   const ihdr = pngChunk('IHDR', ihdrData);
   const idat = pngChunk('IDAT', new Uint8Array([0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01]));
   const iend = pngChunk('IEND', new Uint8Array(0));
@@ -323,17 +491,17 @@ export function createTestPng(width: number, height: number, opts?: { animated?:
 
 export function createTestJpeg(width: number, height: number): Uint8Array {
   return new Uint8Array([
-    0xff, 0xd8, // SOI
-    0xff, 0xc0, // SOF0
-    0x00, 0x0b, // length 11
-    0x08, // precision
+    0xff, 0xd8,
+    0xff, 0xc0,
+    0x00, 0x0b,
+    0x08,
     (height >> 8) & 0xff, height & 0xff,
     (width >> 8) & 0xff, width & 0xff,
-    0x01, // 1 component
+    0x01,
     0x01, 0x11, 0x00,
-    0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00, // SOS
+    0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00,
     0x12, 0x34,
-    0xff, 0xd9, // EOI
+    0xff, 0xd9,
   ]);
 }
 
@@ -349,10 +517,10 @@ export function createTestWebp(width: number, height: number, opts?: { animated?
   const riffSize = 4 + 8 + vp8xPayload.length;
   const out = new Uint8Array(8 + riffSize);
   const view = new DataView(out.buffer);
-  out.set([0x52, 0x49, 0x46, 0x46], 0); // RIFF
+  out.set([0x52, 0x49, 0x46, 0x46], 0);
   view.setUint32(4, riffSize, true);
-  out.set([0x57, 0x45, 0x42, 0x50], 8); // WEBP
-  out.set([0x56, 0x50, 0x38, 0x58], 12); // VP8X
+  out.set([0x57, 0x45, 0x42, 0x50], 8);
+  out.set([0x56, 0x50, 0x38, 0x58], 12);
   view.setUint32(16, vp8xPayload.length, true);
   out.set(vp8xPayload, 20);
   return out;

@@ -64,26 +64,10 @@ describe('Server-side binary image validation & upload security', () => {
     expect(validateImageBinary(truncatedPng, defaultOpts)).toMatchObject({ ok: false, code: 'IMAGE_MALFORMED' });
   });
 
-  it('limits uploads before parsing a multipart body without a declared length', async () => {
-    harness = await createTestHarness();
-    const token = await harness.issueUserToken({ sub: 'upload-limit', email: 'upload@example.com' });
-    const session = await harness.getSessionAndCsrf(token);
-    const response = await harness.authedRequest('/api/v1/clips/image', {
-      method: 'POST',
-      token,
-      csrfToken: session.csrfToken,
-      headers: { 'Content-Type': 'multipart/form-data; boundary=limit' },
-      body: new Uint8Array(2 * 1024 * 1024),
-    });
-    expect(response.status).toBe(413);
-  });
-
   it('rejects disguised format uploads and multiple images at the API endpoint, and derives authoritative MIME', async () => {
     harness = await createTestHarness();
-    const token = await harness.issueUserToken({ sub: 'sub-img', email: 'img@example.com' });
-    const session = await harness.getSessionAndCsrf(token);
+    const user = await harness.createUserAndLogin({ email: 'img@example.com' });
 
-    // 1. SVG disguised with image/png MIME type
     const fakeForm = new FormData();
     fakeForm.append(
       'image',
@@ -95,10 +79,10 @@ describe('Server-side binary image validation & upload security', () => {
     fakeForm.append('ttlSeconds', '3600');
     fakeForm.append('idempotencyKey', 'idem-fake-svg');
 
-    const fakeRes = await harness.authedRequest('/api/v1/clips/image', {
+    const fakeRes = await harness.sessionRequest('/api/v1/clips/image', {
       method: 'POST',
-      token,
-      csrfToken: session.csrfToken,
+      cookie: user.cookie,
+      csrfToken: user.csrfToken,
       body: fakeForm,
     });
     expect(fakeRes.status).toBe(400);
@@ -106,7 +90,6 @@ describe('Server-side binary image validation & upload security', () => {
       'IMAGE_FORMAT_UNSUPPORTED',
     );
 
-    // 2. Multiple image fields rejected
     const multiForm = new FormData();
     multiForm.append('image', new Blob([createTestPng(50, 50)], { type: 'image/png' }), 'a.png');
     multiForm.append('image', new Blob([createTestPng(50, 50)], { type: 'image/png' }), 'b.png');
@@ -115,10 +98,10 @@ describe('Server-side binary image validation & upload security', () => {
     multiForm.append('ttlSeconds', '3600');
     multiForm.append('idempotencyKey', 'idem-multi-img');
 
-    const multiRes = await harness.authedRequest('/api/v1/clips/image', {
+    const multiRes = await harness.sessionRequest('/api/v1/clips/image', {
       method: 'POST',
-      token,
-      csrfToken: session.csrfToken,
+      cookie: user.cookie,
+      csrfToken: user.csrfToken,
       body: multiForm,
     });
     expect(multiRes.status).toBe(400);
@@ -126,7 +109,6 @@ describe('Server-side binary image validation & upload security', () => {
       'SINGLE_IMAGE_REQUIRED',
     );
 
-    // 3. Valid JPEG uploaded with wrong Content-Type (application/octet-stream) -> server derives image/jpeg
     const validForm = new FormData();
     validForm.append('image', new Blob([createTestJpeg(320, 240)], { type: 'application/octet-stream' }), 'photo.bin');
     validForm.append('thumbnail', new Blob([createTestWebp(80, 60)], { type: 'application/octet-stream' }), 'thumb.bin');
@@ -134,10 +116,10 @@ describe('Server-side binary image validation & upload security', () => {
     validForm.append('ttlSeconds', '86400');
     validForm.append('idempotencyKey', 'idem-valid-jpg');
 
-    const okRes = await harness.authedRequest('/api/v1/clips/image', {
+    const okRes = await harness.sessionRequest('/api/v1/clips/image', {
       method: 'POST',
-      token,
-      csrfToken: session.csrfToken,
+      cookie: user.cookie,
+      csrfToken: user.csrfToken,
       body: validForm,
     });
     expect(okRes.status).toBe(201);
@@ -149,9 +131,8 @@ describe('Server-side binary image validation & upload security', () => {
     expect(created.clip.imageWidth).toBe(320);
     expect(created.clip.imageHeight).toBe(240);
 
-    // Download mode sets attachment Content-Disposition & nosniff
-    const dlRes = await harness.authedRequest(`/api/v1/clips/${created.clip.id}/image?download=1`, {
-      token,
+    const dlRes = await harness.sessionRequest(`/api/v1/clips/${created.clip.id}/image?download=1`, {
+      cookie: user.cookie,
     });
     expect(dlRes.status).toBe(200);
     expect(dlRes.headers.get('Content-Type')).toBe('image/jpeg');

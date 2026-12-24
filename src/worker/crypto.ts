@@ -16,6 +16,13 @@ export interface EncryptedBlobPayload {
   readonly ciphertext: Uint8Array;
 }
 
+export interface CsrfBinding {
+  readonly scope: 'session' | 'admin';
+  readonly userId: string;
+  readonly bindingId: string;
+  readonly issuedAt: number;
+}
+
 const textEncoder = new TextEncoder();
 const KEY_VERSION_RE = /^[a-zA-Z0-9_-]{1,32}$/;
 
@@ -44,7 +51,8 @@ function decodeBase64Url(input: string): Uint8Array | null {
   if (!/^[A-Za-z0-9_-]+$/.test(input)) {
     return null;
   }
-  const padded = input.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (input.length % 4)) % 4);
+  const padded =
+    input.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (input.length % 4)) % 4);
   try {
     const binary = atob(padded);
     const bytes = new Uint8Array(binary.length);
@@ -77,6 +85,7 @@ function isKeyRingJson(value: unknown): value is KeyRingJson {
   return Object.prototype.hasOwnProperty.call(keys, record['current']);
 }
 
+// Keep AAD format byte-for-byte identical to v1 so all existing historical clips remain decryptable
 function buildAad(params: {
   readonly userId: string;
   readonly clipId: string;
@@ -88,13 +97,9 @@ function buildAad(params: {
   );
 }
 
-function buildCsrfMessage(params: {
-  readonly userId: string;
-  readonly subject: string;
-  readonly tokenIat: number;
-}): Uint8Array {
+function buildCsrfMessage(binding: CsrfBinding): Uint8Array {
   return textEncoder.encode(
-    `clip-bridge:csrf:v1|${params.userId}|${params.subject}|${params.tokenIat}`,
+    `clip-bridge:csrf:v2|${binding.scope}|${binding.userId}|${binding.bindingId}|${binding.issuedAt}`,
   );
 }
 
@@ -134,7 +139,6 @@ export class KeyRing {
       throw new AppError(503, 'ENCRYPTION_NOT_CONFIGURED', '服务尚未配置应用层加密密钥。');
     }
 
-    // Convenience for first-time Deploy to Cloudflare setup: accept a raw 32-byte base64 or 64-hex key as version "v1"
     if (!trimmed.startsWith('{')) {
       const keyBytes = decodeSingleKeyMaterial(trimmed);
       return new KeyRing('v1', new Map([['v1', keyBytes]]));
@@ -272,30 +276,21 @@ export class KeyRing {
     }
   }
 
-  async createCsrfToken(params: {
-    readonly userId: string;
-    readonly subject: string;
-    readonly tokenIat: number;
-  }): Promise<string> {
+  async createCsrfToken(binding: CsrfBinding): Promise<string> {
     const version = this.currentVersion;
     const { csrfKey } = await this.getVersionKeys(version);
-    const message = buildCsrfMessage(params);
+    const message = buildCsrfMessage(binding);
     const mac = await crypto.subtle.sign('HMAC', csrfKey, message);
     return `${version}.${encodeBase64Url(new Uint8Array(mac))}`;
   }
 
-  async verifyCsrfToken(params: {
-    readonly token: string;
-    readonly userId: string;
-    readonly subject: string;
-    readonly tokenIat: number;
-  }): Promise<boolean> {
-    const dotIndex = params.token.indexOf('.');
-    if (dotIndex <= 0 || dotIndex !== params.token.lastIndexOf('.')) {
+  async verifyCsrfToken(token: string, binding: CsrfBinding): Promise<boolean> {
+    const dotIndex = token.indexOf('.');
+    if (dotIndex <= 0 || dotIndex !== token.lastIndexOf('.')) {
       return false;
     }
-    const version = params.token.slice(0, dotIndex);
-    const encodedMac = params.token.slice(dotIndex + 1);
+    const version = token.slice(0, dotIndex);
+    const encodedMac = token.slice(dotIndex + 1);
     if (!KEY_VERSION_RE.test(version) || !this.rawKeys.has(version)) {
       return false;
     }
@@ -304,7 +299,7 @@ export class KeyRing {
       return false;
     }
     const { csrfKey } = await this.getVersionKeys(version);
-    const message = buildCsrfMessage(params);
+    const message = buildCsrfMessage(binding);
     return crypto.subtle.verify('HMAC', csrfKey, macBytes, message);
   }
 }

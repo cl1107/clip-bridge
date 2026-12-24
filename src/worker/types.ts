@@ -1,4 +1,5 @@
 export type UserId = string & { readonly __brand: 'UserId' };
+export type SessionId = string & { readonly __brand: 'SessionId' };
 export type ClipId = string & { readonly __brand: 'ClipId' };
 export type BlobKind = 'text' | 'thumb' | 'image';
 
@@ -8,7 +9,9 @@ export interface Env {
   readonly APP_ORIGIN?: string;
   readonly ACCESS_TEAM_DOMAIN?: string;
   readonly ACCESS_AUD?: string;
+  readonly SUPER_ADMIN_EMAIL?: string;
   readonly CLIP_ENC_KEYS?: string;
+  // Legacy variable kept in type for backward-compatibility; NOT used to gate ordinary password users
   readonly ALLOWED_EMAILS?: string;
   // Optional numeric overrides for tuning or testing
   readonly USER_MAX_ITEMS?: string;
@@ -18,6 +21,8 @@ export interface Env {
   readonly SITE_DB_STOP_BYTES?: string;
   readonly RATE_LIMIT_PER_MINUTE?: string;
   readonly RATE_LIMIT_PER_DAY?: string;
+  readonly LOGIN_EMAIL_MAX_FAILS?: string;
+  readonly LOGIN_IP_MAX_FAILS?: string;
 }
 
 export interface VerifiedIdentity {

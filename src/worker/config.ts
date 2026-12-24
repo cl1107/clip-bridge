@@ -2,6 +2,9 @@ import {
   ALLOWED_TTL_SECONDS,
   DEFAULT_TTL_SECONDS,
   LIMITS,
+  MAX_TTL_SECONDS,
+  SESSION_POLICY,
+  type AllowedTtlSeconds,
 } from '../shared/constants';
 import type { LimitsConfigSnapshot } from '../shared/types';
 import { AppError, type Env } from './types';
@@ -12,7 +15,7 @@ export interface RuntimeConfig {
   readonly accessIssuer: string;
   readonly accessJwksUrl: string;
   readonly accessAud: string;
-  readonly allowedEmails: ReadonlySet<string> | null;
+  readonly superAdminEmail: string;
   readonly encKeysRaw: string;
   readonly userMaxItems: number;
   readonly userMaxBytes: number;
@@ -21,9 +24,13 @@ export interface RuntimeConfig {
   readonly siteDbStopBytes: number;
   readonly rateLimitPerMinute: number;
   readonly rateLimitPerDay: number;
+  readonly loginEmailMaxFails: number;
+  readonly loginIpMaxFails: number;
 }
 
-const VALID_TEAM_DOMAIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+const VALID_TEAM_DOMAIN_RE =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+const VALID_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 function parsePositiveInt(raw: string | undefined, fallback: number, maxAllowed: number): number {
   if (!raw || raw.trim() === '') return fallback;
@@ -44,11 +51,21 @@ function normalizeTeamDomain(raw: string): string | null {
   return trimmed;
 }
 
+export function normalizeEmailStrict(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const email = raw.trim().toLowerCase();
+  if (email.length < 3 || email.length > 320 || !VALID_EMAIL_RE.test(email)) {
+    return null;
+  }
+  return email;
+}
+
 function normalizeOrigin(raw: string | undefined): string | null {
   if (!raw || raw.trim() === '') return null;
   try {
     const parsed = new URL(raw.trim());
-    const localTest = parsed.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(parsed.hostname);
+    const localTest =
+      parsed.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(parsed.hostname);
     if (parsed.username || parsed.password || (parsed.protocol !== 'https:' && !localTest)) {
       return null;
     }
@@ -64,12 +81,13 @@ function normalizeOrigin(raw: string | undefined): string | null {
 export function loadRuntimeConfig(env: Env): RuntimeConfig {
   const teamDomainRaw = env.ACCESS_TEAM_DOMAIN?.trim() ?? '';
   const accessAud = env.ACCESS_AUD?.trim() ?? '';
+  const superAdminRaw = env.SUPER_ADMIN_EMAIL?.trim() ?? '';
 
-  if (teamDomainRaw === '' || accessAud === '') {
+  if (teamDomainRaw === '' || accessAud === '' || superAdminRaw === '') {
     throw new AppError(
       503,
       'AUTH_NOT_CONFIGURED',
-      '服务尚未完成 Cloudflare Access 认证配置，已拒绝访问。',
+      '服务尚未完成 Cloudflare Access 与超级管理员邮箱配置，已拒绝访问。',
     );
   }
 
@@ -79,6 +97,15 @@ export function loadRuntimeConfig(env: Env): RuntimeConfig {
       503,
       'AUTH_CONFIG_INVALID',
       'Cloudflare Access 团队域名配置无效，已拒绝访问。',
+    );
+  }
+
+  const superAdminEmail = normalizeEmailStrict(superAdminRaw);
+  if (!superAdminEmail) {
+    throw new AppError(
+      503,
+      'AUTH_CONFIG_INVALID',
+      'SUPER_ADMIN_EMAIL 配置无效，已拒绝访问。',
     );
   }
 
@@ -96,16 +123,6 @@ export function loadRuntimeConfig(env: Env): RuntimeConfig {
     throw new AppError(503, 'ORIGIN_CONFIG_INVALID', 'APP_ORIGIN 缺失或无效，已拒绝访问。');
   }
 
-  let allowedEmails: ReadonlySet<string> | null = null;
-  if (env.ALLOWED_EMAILS && env.ALLOWED_EMAILS.trim() !== '') {
-    const emails = env.ALLOWED_EMAILS.split(',')
-      .map((item) => item.trim().toLowerCase())
-      .filter((item) => item.length > 0);
-    if (emails.length > 0) {
-      allowedEmails = new Set(emails);
-    }
-  }
-
   const accessIssuer = `https://${accessTeamDomain}`;
   const accessJwksUrl = `${accessIssuer}/cdn-cgi/access/certs`;
 
@@ -115,9 +132,9 @@ export function loadRuntimeConfig(env: Env): RuntimeConfig {
     accessIssuer,
     accessJwksUrl,
     accessAud,
-    allowedEmails,
+    superAdminEmail,
     encKeysRaw,
-    userMaxItems: parsePositiveInt(env.USER_MAX_ITEMS, LIMITS.USER_MAX_ITEMS, 1000),
+    userMaxItems: parsePositiveInt(env.USER_MAX_ITEMS, LIMITS.USER_MAX_ITEMS, LIMITS.USER_QUOTA_ITEMS_HARD_CAP),
     userMaxBytes: parsePositiveInt(env.USER_MAX_BYTES, LIMITS.USER_MAX_BYTES, LIMITS.SITE_MAX_PAYLOAD_BYTES),
     siteMaxPayloadBytes: parsePositiveInt(
       env.SITE_MAX_PAYLOAD_BYTES,
@@ -144,10 +161,33 @@ export function loadRuntimeConfig(env: Env): RuntimeConfig {
       LIMITS.RATE_LIMIT_PER_DAY,
       2000,
     ),
+    loginEmailMaxFails: parsePositiveInt(
+      env.LOGIN_EMAIL_MAX_FAILS,
+      SESSION_POLICY.LOGIN_EMAIL_MAX_FAILS,
+      50,
+    ),
+    loginIpMaxFails: parsePositiveInt(
+      env.LOGIN_IP_MAX_FAILS,
+      SESSION_POLICY.LOGIN_IP_MAX_FAILS,
+      200,
+    ),
   };
 }
 
-export function buildLimitsSnapshot(config: RuntimeConfig): LimitsConfigSnapshot {
+export function buildLimitsSnapshot(
+  config: RuntimeConfig,
+  userLimits?: {
+    readonly maxItems: number;
+    readonly maxBytes: number;
+    readonly defaultTtl: AllowedTtlSeconds;
+    readonly maxTtl: AllowedTtlSeconds;
+  },
+): LimitsConfigSnapshot {
+  const maxTtl = userLimits?.maxTtl ?? MAX_TTL_SECONDS;
+  const defaultTtlRaw = userLimits?.defaultTtl ?? DEFAULT_TTL_SECONDS;
+  const allowedTtls = ALLOWED_TTL_SECONDS.filter((ttl) => ttl <= maxTtl);
+  const defaultTtl = (defaultTtlRaw <= maxTtl ? defaultTtlRaw : allowedTtls[allowedTtls.length - 1] ?? DEFAULT_TTL_SECONDS);
+
   return {
     textMaxBytes: LIMITS.TEXT_MAX_BYTES,
     imageInputMaxBytes: LIMITS.IMAGE_INPUT_MAX_BYTES,
@@ -155,11 +195,12 @@ export function buildLimitsSnapshot(config: RuntimeConfig): LimitsConfigSnapshot
     imageMaxLongEdge: LIMITS.IMAGE_MAX_LONG_EDGE,
     imageProcessedMaxBytes: LIMITS.IMAGE_PROCESSED_MAX_BYTES,
     thumbMaxBytes: LIMITS.THUMB_MAX_BYTES,
-    userMaxItems: config.userMaxItems,
-    userMaxBytes: config.userMaxBytes,
+    userMaxItems: userLimits?.maxItems ?? config.userMaxItems,
+    userMaxBytes: userLimits?.maxBytes ?? config.userMaxBytes,
     rateLimitPerMinute: config.rateLimitPerMinute,
     rateLimitPerDay: config.rateLimitPerDay,
-    allowedTtls: ALLOWED_TTL_SECONDS,
-    defaultTtl: DEFAULT_TTL_SECONDS,
+    allowedTtls,
+    defaultTtl,
+    maxTtl,
   };
 }
