@@ -32,17 +32,41 @@
 2. 一个已托管在 Cloudflare DNS 的个人域名（用于绑定独立子域，如 `clip.example.com`）。
 3. 在 Cloudflare Dashboard 中启用 **Zero Trust（Free 方案）**，用于配置 Access 邮箱验证码登录。
 
-### 2. 点击按钮完成首次部署（自动创建 D1 与迁移）
+### 2. 首次部署与已有 Workers Builds 项目核对（区分未建库 / 已绑定 D1）
 
-建议先按第 3 步创建 Access 应用，记录域名、团队域名和 AUD，再按第 4 步生成并妥善保存加密密钥。部署向导若显示配置输入框，直接填入这四项。部署后只需补齐缺少的值并绑定域名。配置文件使用 `keep_vars` 保留控制台设置。
+建议先按第 3 步创建 Access 应用，记录域名、团队域名和 AUD，再按第 4 步生成并妥善保存加密密钥。部署向导若显示配置输入框，直接填入这四项。部署后只需补齐缺少的值并绑定域名。配置文件使用 `keep_vars: true` 保留控制台变量，且日常重部署不会覆盖或更换 Worker Secrets。
 
-1. 点击 **[Deploy to Cloudflare](https://deploy.workers.cloudflare.com/?url=https://github.com/cl1107/clip-bridge)**，按引导关联 GitHub/GitLab 仓库（Cloudflare 会为你克隆一份自己的仓库并接入 Workers Builds）。
-2. **D1 自动创建与绑定**：仓库中的 `wrangler.jsonc` 不包含任何账号特定 `database_id`，Cloudflare 部署向导会自动识别 `DB` 绑定，在你的账号下新建 D1 数据库并回填对应 ID。
-3. **自动构建与幂等迁移**：Cloudflare 会执行 `package.json` 中的：
-   - 构建命令：`npm run build`（即 `vite build`）
-   - 部署命令：`npm run deploy`（即 `wrangler d1 migrations apply DB --remote -y && wrangler deploy`）
-   - 迁移命令使用绑定名 `DB` 而非写死库名，即使你在向导中自定义了数据库名称也能正常执行；`migrations/0001_init.sql` 与 D1 迁移表保证首次及后续重复部署完全幂等。
-4. **注意安全默认行为**：`wrangler.jsonc` 默认关闭了 `workers_dev: false` 和 `preview_urls: false`，且 `APP_ORIGIN`、`ACCESS_TEAM_DOMAIN`、`ACCESS_AUD`、`CLIP_ENC_KEYS` 默认为空。因此在完成下述第 3、4 步之前，所有 `/api/*` 请求都会自动拒绝（HTTP `503`），避免产生无保护入口。
+> **重要（Cloudflare Workers Builds 命令核对）**：
+> - **Build command**：`pnpm run build`（即 `vite build`）
+> - **Deploy command**：**必须设为 `pnpm run deploy`**（即 `wrangler d1 migrations apply DB --remote -y && wrangler deploy`）。
+> - 若沿用默认的 `npx wrangler deploy`，会**跳过 D1 迁移步骤**，导致数据库虽已绑定但缺少业务表。
+
+#### 场景 A：未建库的首次部署流程
+
+- **方式 1（推荐）：使用官方 Deploy to Cloudflare 按钮**
+  1. 点击 **[Deploy to Cloudflare](https://deploy.workers.cloudflare.com/?url=https://github.com/cl1107/clip-bridge)**，按引导关联 GitHub/GitLab 仓库（Cloudflare 会为你克隆一份仓库并接入 Workers Builds）。
+  2. **自动创建并绑定 D1**：本仓库 `wrangler.jsonc` 不含任何账号特定 `database_id`，官方部署向导会自动识别 `DB` 绑定，在你的账号下新建 D1 数据库并回填 ID。
+  3. **自动构建与幂等迁移**：向导执行 `build` 与 `deploy`（迁移命令按绑定名 `DB` 执行而非写死库名，`migrations/0001_init.sql` 与 `d1_migrations` 保证首次及后续重复部署幂等）。
+- **方式 2：手动在 Workers Builds 连接仓库（未通过按钮自动建库）**
+  1. **先创建 D1 数据库**：由于 `wrangler d1 migrations apply DB --remote -y` 要求目标库已存在，请先在 Cloudflare Dashboard（**Storage & Databases → D1**）创建名为 `clip-bridge-db` 的数据库，或本地执行 `npx wrangler d1 create clip-bridge-db`。
+  2. 在 Workers Builds 设置 **Build command** 为 `pnpm run build`、**Deploy command** 为 `pnpm run deploy`（支持 Cloudflare 构建环境默认 `pnpm 9.x` 及本地 `pnpm 12.x` 的 `--frozen-lockfile` 安装）。
+  3. 触发首次部署，自动执行 `0001_init.sql` 建表并部署 Worker。
+
+#### 场景 B：已有 Cloudflare Workers Builds 项目（已建库 / 已绑定 D1）
+
+**修改构建或部署命令前，请先核对现有生产 D1 绑定，切勿误建新库或切错库：**
+
+1. 打开 Cloudflare Dashboard → **Workers & Pages → `<你的 Worker>` → Settings → Bindings**，确认绑定名 `DB` 对应的 D1 数据库名称与 ID。
+2. **核对库名与配置一致性**：
+   - 若现有库名即为 `clip-bridge-db`：直接沿用当前 `wrangler.jsonc` 即可，Wrangler 会按 `database_name` 复用该已有库，不会重复创建新库。
+   - 若现有生产库使用了**其他自定义名称**：请先在你自己的部署仓库中将 `wrangler.jsonc` 的 `d1_databases[0].database_name`（及对应 `database_id`）改为该已有生产库，**不要**在库名不一致时直接运行 `wrangler deploy`，以免 `DB` 绑定被改指向新建的空库 `clip-bridge-db`。
+3. **检查并更正 Deploy command**：
+   - 进入 **Settings → Builds & Deployments**，确认 **Build command** 为 `pnpm run build`，将 **Deploy command** 从 `npx wrangler deploy` 改为 `pnpm run deploy`。
+   - 若此前仅跑过 `npx wrangler deploy` 而未执行过迁移，改为 `pnpm run deploy` 后重新部署即可自动补齐表结构；若库内已有表与生产数据，`d1_migrations` 与 `IF NOT EXISTS` 语句保证迁移幂等，不会清空或覆盖既有数据。
+
+#### 默认安全保护（Fail-Closed）
+
+`wrangler.jsonc` 默认关闭了 `workers_dev: false` 和 `preview_urls: false`，且不包含任何账号凭据。在完成下述第 3、4 步配置前，所有 `/api/*` 请求都会自动拒绝（HTTP `503`），避免出现未受 Access 保护的公开入口。
 
 ### 3. 配置独立域名与 Cloudflare Access（必须）
 

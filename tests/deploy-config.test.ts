@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import yaml from 'js-yaml';
 import { describe, expect, it } from 'vitest';
 import { applyMigrationSql, createTestHarness } from './helpers/testEnv';
 
@@ -43,6 +44,20 @@ describe('Public repo hygiene, Deploy to Cloudflare config, and migration idempo
     expect(pkg.cloudflare?.bindings?.['CLIP_ENC_KEYS']).toBeDefined();
   });
 
+  it('keeps pnpm-workspace.yaml compatible with pnpm 9.x and preserves pnpm 12 build allowlist', () => {
+    const workspaceRaw = readFileSync(resolve(root, 'pnpm-workspace.yaml'), 'utf8');
+    const workspace = yaml.load(workspaceRaw) as {
+      packages?: string[];
+      allowBuilds?: Record<string, boolean>;
+    };
+    const lockHeader = readFileSync(resolve(root, 'pnpm-lock.yaml'), 'utf8').split('\n')[0];
+
+    expect(Array.isArray(workspace.packages)).toBe(true);
+    expect(workspace.packages).toContain('.');
+    expect(workspace.allowBuilds).toMatchObject({ esbuild: true, workerd: true });
+    expect(lockHeader).toBe("lockfileVersion: '9.0'");
+  });
+
   it('includes official Deploy to Cloudflare button in README and zero real credentials or personal paths', () => {
     const readme = readFileSync(resolve(root, 'README.md'), 'utf8');
     const devVarsExample = readFileSync(resolve(root, '.dev.vars.example'), 'utf8');
@@ -50,6 +65,7 @@ describe('Public repo hygiene, Deploy to Cloudflare config, and migration idempo
     expect(readme).toContain(
       '[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/cl1107/clip-bridge)',
     );
+    expect(readme).toContain('pnpm run deploy');
     expect(readme).not.toContain('/Users/');
     expect(readme).not.toMatch(/AKIA[0-9A-Z]{16}/);
     expect(devVarsExample).toMatch(/^ACCESS_AUD=$/m);
