@@ -1,9 +1,11 @@
+import { flushSync } from 'react-dom';
 import { ClipFilter } from './components/ClipFilter';
 import { Mark, Icon } from './components/Symbols';
 import {
   useCallback,
   useEffect,
   useMemo,
+  useLayoutEffect,
   useRef,
   useState,
   type ChangeEvent,
@@ -44,12 +46,11 @@ import {
   type ProcessedImageBundle,
 } from './imageProcessor';
 import { detectSuspectedSecrets } from './secretGuard';
-import { TabSyncCoordinator } from './syncManager';
+import { ACCOUNT_MARKER, TabSyncCoordinator } from './syncManager';
 
 type FilterKind = 'all' | 'text' | 'image';
 
 const DEVICE_ALIAS_STORAGE_KEY = 'clip-bridge:device-alias';
-const LAST_USER_HASH_KEY = 'clip-bridge:session-marker';
 
 function readStoredDeviceAlias(): string {
   try {
@@ -74,7 +75,7 @@ function writeStoredDeviceAlias(alias: string): void {
 function clearNonContentPreferences(): void {
   try {
     window.localStorage.removeItem(DEVICE_ALIAS_STORAGE_KEY);
-    window.localStorage.removeItem(LAST_USER_HASH_KEY);
+    window.localStorage.removeItem(ACCOUNT_MARKER);
   } catch {
     // Ignore
   }
@@ -141,7 +142,6 @@ export function App() {
 
   // Privacy veil & UI modals
   const [privacyMasked, setPrivacyMasked] = useState<boolean>(false);
-  const [verifyingResume, setVerifyingResume] = useState<boolean>(false);
   const [toast, setToast] = useState<string | null>(null);
   const [nowTickMs, setNowTickMs] = useState<number>(() => Date.now());
 
@@ -159,7 +159,9 @@ export function App() {
   const lightboxDialogRef = useRef<HTMLDialogElement | null>(null);
   const passwordDialogRef = useRef<HTMLDialogElement | null>(null);
   const coordinatorRef = useRef<TabSyncCoordinator | null>(null);
-  const resumeGeneration = useRef(0);
+  const authGeneration = useRef(0);
+  const offsetRef = useRef(0);
+  offsetRef.current = serverOffsetMs;
   const listGeneration = useRef(0);
   const revisionRef = useRef<number>(0);
   const filterKindRef = useRef<FilterKind>('all');
@@ -208,7 +210,7 @@ export function App() {
 
   const wipeAllClientState = useCallback(
     (reason: string, isLogout = false) => {
-      resumeGeneration.current++;
+      authGeneration.current++;
       listGeneration.current++;
       revokeAllObjectUrls();
       api.clearAuth();
@@ -224,7 +226,14 @@ export function App() {
       setComposerFeedback(null);
       setDetailFeedback(null);
       setPrivacyMasked(false);
-      setVerifyingResume(false);
+      selectedClipIdRef.current = null;
+      setPwCurrent('');
+      setPwNext('');
+      setPwConfirm('');
+      setFilterKind('all');
+      setOfflineBanner(null);
+      setLoadingList(false);
+      setLoadingMore(false);
       if (isLogout) {
         clearNonContentPreferences();
       }
@@ -260,6 +269,7 @@ export function App() {
 
   const loadClips = useCallback(
     async (kind: FilterKind, cursor?: string | null, activity: ActivityMode = 'background') => {
+      const owner = authGeneration.current;
       const generation = ++listGeneration.current;
       const append = Boolean(cursor);
       if (append) {
@@ -311,6 +321,7 @@ export function App() {
         setNextCursor(res.nextCursor);
         return true;
       } catch (err) {
+        if (owner !== authGeneration.current) return false;
         const msg = handleApiFailure(err, '加载记录列表失败。');
         if (!(err instanceof ApiClientError && err.isAuthExpired)) {
           showToast(msg);
@@ -382,13 +393,16 @@ export function App() {
       if (thumbUrlsRef.current.has(clipId) || thumbInflightRef.current.has(clipId)) {
         return;
       }
+      const owner = authGeneration.current;
       thumbInflightRef.current.add(clipId);
       try {
         const blob = await api.fetchClipBlob(clipId, 'thumb');
+        if (owner !== authGeneration.current) return;
         const url = URL.createObjectURL(blob);
         thumbUrlsRef.current.set(clipId, url);
         setThumbUrls((prev) => ({ ...prev, [clipId]: url }));
       } catch (err) {
+        if (owner !== authGeneration.current) return;
         if (err instanceof ApiClientError && err.status === 404) {
           setItems((prev) => prev.filter((item) => item.id !== clipId));
         } else {
@@ -415,6 +429,7 @@ export function App() {
         }
         setThumbUrls(Object.fromEntries(thumbUrlsRef.current.entries()));
         if (selectedClipIdRef.current && !keptIds.has(selectedClipIdRef.current)) {
+          selectedClipIdRef.current = null;
           setSelectedClipId(null);
           setDetailClip(null);
           revokeDetailImageUrl();
@@ -426,22 +441,25 @@ export function App() {
   );
 
   const runSyncCheck = useCallback(async () => {
+    const owner = authGeneration.current;
+    const started = Date.now();
     try {
       const syncRes = await api.getSync();
+      if (owner !== authGeneration.current || syncRes.revision < revisionRef.current) return null;
       setOfflineBanner(null);
-      setServerOffsetMs(syncRes.serverTime - Date.now());
+      setServerOffsetMs(syncRes.serverTime - started);
       setLastSyncedAt(Date.now());
       setUsage(syncRes.usage);
       setSiteStatus(syncRes.siteStatus);
       coordinatorRef.current?.setSyncMode(syncRes.siteStatus.syncMode);
       pruneLocallyExpired(syncRes.serverTime);
 
-      if (syncRes.revision !== revisionRef.current) {
+      if (syncRes.revision > revisionRef.current) {
         if (!(await loadClips(filterKindRef.current))) return null;
       }
       return syncRes;
     } catch (err) {
-      handleApiFailure(err, '同步状态失败。');
+      if (owner === authGeneration.current) handleApiFailure(err, '同步状态失败。');
       return null;
     }
   }, [api, handleApiFailure, loadClips, pruneLocallyExpired]);
@@ -449,16 +467,18 @@ export function App() {
   const applyAuthenticatedSession = useCallback(
     async (sess: SessionResponse) => {
       try {
-        const prevMarker = window.localStorage.getItem(LAST_USER_HASH_KEY);
+        const prevMarker = window.localStorage.getItem(ACCOUNT_MARKER);
         if (prevMarker && prevMarker !== sess.user.id) {
           clearNonContentPreferences();
           setDeviceAlias(sess.session.deviceLabel || '本机设备');
         }
-        window.localStorage.setItem(LAST_USER_HASH_KEY, sess.user.id);
+        window.localStorage.setItem(ACCOUNT_MARKER, sess.user.id);
       } catch {
         // Ignore storage errors
       }
 
+      authGeneration.current++;
+      setPrivacyMasked(document.hidden);
       setSession(sess);
       setUsage(sess.usage);
       setSiteStatus(sess.siteStatus);
@@ -506,11 +526,77 @@ export function App() {
   useEffect(() => {
     if (authState !== 'ready' || !session || session.user.mustChangePassword) return;
 
+    const owner = authGeneration.current;
+    const current = session.session;
+    let idleDeadline = current.idleExpiresAt;
+    let inspecting = false;
+    let pendingRevision = 0;
+    let active = true;
+    const expire = () => wipeAllClientState('登录会话已失效，请重新登录。');
+
+    const checkLocalState = () => {
+      if (!active || owner !== authGeneration.current) return;
+      const now = Date.now();
+      const serverNow = now + offsetRef.current;
+      if (serverNow >= current.absoluteExpiresAt) return expire();
+      setNowTickMs(now);
+      pruneLocallyExpired(serverNow);
+      if (serverNow < idleDeadline) {
+        setPrivacyMasked(document.hidden);
+        return;
+      }
+      // Only the cached sliding deadline can be stale after real activity.
+      // Never show expired content while checking that exceptional case.
+      setPrivacyMasked(true);
+      if (inspecting || document.hidden) return;
+      inspecting = true;
+      void api.inspectSession().then(fresh => {
+        if (!active || owner !== authGeneration.current) return;
+        if (fresh.session.id !== current.id || fresh.user.id !== session.user.id ||
+            fresh.session.idleExpiresAt <= serverNow || fresh.user.mustChangePassword) {
+          expire();
+          return;
+        }
+        idleDeadline = fresh.session.idleExpiresAt;
+        inspecting = false;
+        checkLocalState();
+      }).catch(() => {
+        if (active && owner === authGeneration.current) expire();
+      });
+    };
+
+    const checkAccount = () => {
+      try {
+        const marker = localStorage.getItem(ACCOUNT_MARKER);
+        if (marker && marker !== session.user.id) {
+          wipeAllClientState('登录账号已切换，请重新登录。');
+          return false;
+        }
+      } catch {
+        // Storage is optional. The server also checks X-Clip-User.
+      }
+      return true;
+    };
+    const onStorage = (event: StorageEvent) => {
+      if (event.storageArea === window.localStorage && (event.key === ACCOUNT_MARKER || event.key === null)) {
+        if (!event.newValue) expire();
+        else checkAccount();
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    const timer = window.setInterval(checkLocalState, 1000);
+    checkLocalState();
+
     const coordinator = new TabSyncCoordinator(session.user.id, {
       onPollNeeded: () => runSyncCheck(),
       onRemoteSyncState: (payload) => {
+        if (owner !== authGeneration.current || payload.revision < revisionRef.current) return;
+        if (document.hidden) {
+          pendingRevision = Math.max(pendingRevision, payload.revision);
+          return;
+        }
         setOfflineBanner(null);
-        setServerOffsetMs(payload.serverTime - Date.now());
+        // A delayed broadcast is not a reliable clock sample.
         setLastSyncedAt(Date.now());
         setUsage(payload.usage);
         setSiteStatus(payload.siteStatus);
@@ -521,31 +607,25 @@ export function App() {
         }
       },
       onRemoteMutation: (remoteRevision) => {
-        if (remoteRevision !== revisionRef.current) {
+        if (owner !== authGeneration.current) return;
+        if (document.hidden) pendingRevision = Math.max(pendingRevision, remoteRevision);
+        else if (remoteRevision > revisionRef.current) {
           void loadClips(filterKindRef.current);
         }
       },
       onRemoteLogout: () => {
-        wipeAllClientState('您已在其他标签页退出登录，当前页面已自动清空。', true);
+        if (owner !== authGeneration.current) return;
+        wipeAllClientState('您已在其他标签页退出登录，当前页面已自动清空。');
       },
       onVisibilityChange: (visible) => {
-        const generation = ++resumeGeneration.current;
-        setPrivacyMasked(true);
-        accountDialog.current?.close();
-        passwordDialogRef.current?.close();
-        clearDialogRef.current?.close();
-        lightboxDialogRef.current?.close();
-        if (!visible) return;
-        setVerifyingResume(true);
-        void runSyncCheck().then((result) => {
-          if (generation !== resumeGeneration.current || document.hidden) return;
-          if (!result) {
-            wipeAllClientState('暂时无法重新验证账号，请连接网络后重新登录。');
-            return;
-          }
-          setVerifyingResume(false);
-          setPrivacyMasked(false);
+        flushSync(() => {
+          if (!visible) setPrivacyMasked(true);
+          else if (checkAccount()) checkLocalState();
         });
+        if (visible && owner === authGeneration.current && pendingRevision > revisionRef.current) {
+          pendingRevision = 0;
+          void loadClips(filterKindRef.current);
+        }
       },
     });
 
@@ -553,21 +633,13 @@ export function App() {
     coordinatorRef.current = coordinator;
 
     return () => {
+      active = false;
+      window.clearInterval(timer);
+      window.removeEventListener('storage', onStorage);
       coordinator.destroy();
       coordinatorRef.current = null;
     };
-  }, [authState, loadClips, pruneLocallyExpired, runSyncCheck, session, wipeAllClientState]);
-
-  // Local TTL countdown & auto-pruning ticker (no network request!)
-  useEffect(() => {
-    if (authState !== 'ready') return;
-    const timer = window.setInterval(() => {
-      const now = Date.now();
-      setNowTickMs(now);
-      pruneLocallyExpired(now + serverOffsetMs);
-    }, 1_000);
-    return () => window.clearInterval(timer);
-  }, [authState, pruneLocallyExpired, serverOffsetMs]);
+  }, [api, authState, loadClips, pruneLocallyExpired, runSyncCheck, session, wipeAllClientState]);
 
   // Revoke all object URLs on unmount
   useEffect(() => {
@@ -600,7 +672,12 @@ export function App() {
       setImageProcessing(true);
       clearStagedImage();
       try {
+        const owner = authGeneration.current;
         const bundle = await processImageForUpload(file);
+        if (owner !== authGeneration.current) {
+          URL.revokeObjectURL(bundle.previewUrl);
+          return;
+        }
         setStagedImage(bundle);
         setDraftIdempotencyKey(generateIdempotencyKey());
       } catch (err) {
@@ -1011,15 +1088,15 @@ export function App() {
     }
   };
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const dialog = detailDialog.current;
-    if (selectedClipId && !privacyMasked && !verifyingResume) {
+    if (selectedClipId) {
       dialog?.showModal();
     } else {
       lightboxDialogRef.current?.close();
       dialog?.close();
     }
-  }, [selectedClipId, privacyMasked, verifyingResume]);
+  }, [selectedClipId]);
 
   function closeDetail() {
     selectedClipIdRef.current = null;
@@ -1111,7 +1188,7 @@ export function App() {
   const normalizedOwnAlias = deviceAlias.trim() || '本机设备';
 
   return (
-    <div className="app-shell">
+    <div className={privacyMasked ? 'app-shell masked' : 'app-shell'}>
       {/* Header */}
       <header className="topbar">
         <div className="brand-group">
@@ -1219,8 +1296,6 @@ export function App() {
             onDragLeave={() => setDragActive(false)}
             onDrop={handleDrop}
           >
-            <span className="shortcut-hint">{/Mac/.test(navigator.platform) ? '⌘' : 'Ctrl'} + Enter</span>
-            <h2 className="compose-title"><Icon name="edit" />发送内容</h2>
             <div className="composer-notice-row">
               <span className="visibility-tag"><Icon name="shield" /> 仅同账号可见，请勿发送敏感信息</span>
               <span className={`byte-counter ${textByteCount > LIMITS.TEXT_MAX_BYTES ? 'over' : ''}`}>
@@ -1339,7 +1414,7 @@ export function App() {
             </div>
 
             <div className="composer-right-tools">
-
+              <span className="shortcut-hint">{/Mac/.test(navigator.platform) ? '⌘' : 'Ctrl'} + Enter</span>
               <button
                 type="button"
                 className="btn btn-primary"
@@ -1359,21 +1434,6 @@ export function App() {
               </button>
             </div>
           </div>
-          {usage && (
-            <div className="quota-meter" data-testid="usage-meter">
-              <span>
-                已用 {usage.itemCount}/{usage.maxItems} 条 · {formatBytes(usage.totalBytes)}/
-                {formatBytes(usage.maxBytes)}
-              </span>
-              <div className="quota-track" aria-hidden="true">
-                <div
-                  className={quotaFillClass}
-                  style={{ width: `${Math.round(usageMaxRatio * 100)}%` }}
-                />
-              </div>
-            </div>
-          )}
-
         </div>
         <div className="history">
           {copied && <span role="status" className="sr-only">已复制到剪贴板</span>}
@@ -1384,6 +1444,20 @@ export function App() {
           <section className="toolbar-bar" aria-label="记录筛选与同步状态">
             <h2 className="recent">最近记录</h2>
             <ClipFilter value={filterKind} onChange={handleFilterChange} />
+            {usage && (
+              <div className="quota-meter" data-testid="usage-meter">
+                <span>
+                  已用 {usage.itemCount}/{usage.maxItems} 条 · {formatBytes(usage.totalBytes)}/
+                  {formatBytes(usage.maxBytes)}
+                </span>
+                <div className="quota-track" aria-hidden="true">
+                  <div
+                    className={quotaFillClass}
+                    style={{ width: `${Math.round(usageMaxRatio * 100)}%` }}
+                  />
+                </div>
+              </div>
+            )}
             <div className="status-cluster">
               <button
                 type="button"
@@ -1428,7 +1502,7 @@ export function App() {
                       </div>
                       <button className="clip-open" onClick={() => void openClipDetail(clip)}>
                         <span className={kind === 'code' ? 'clip-text-preview multiline' : 'clip-text-preview'}>
-                          {privacyMasked ? '已遮蔽' : clip.kind === 'text'
+                          {clip.kind === 'text'
                             ? clip.textPreview + (clip.textTruncated ? '…' : '')
                             : `${clip.mimeType.slice(6).toUpperCase()} 图片 · ${clip.imageWidth} × ${clip.imageHeight} px`}
                         </span>
@@ -1441,11 +1515,24 @@ export function App() {
                           </span>
                         </span>
                       </button>
-                      <button className={`btn quick-copy ${isCopied ? 'copied' : ''}`} aria-label={clip.kind === 'text' ? '复制文本' : '复制图片'}
-                        onClick={() => void copyFromList(clip)}>
-                        <Icon name={isCopied ? 'check' : 'copy'} /><span>{isCopied ? '已复制' : '复制'}</span>
-                      </button>
-                      <Icon name="next" />
+                      <div className="clip-actions">
+                        <button
+                          type="button"
+                          className={`btn quick-copy ${isCopied ? 'copied' : ''}`}
+                          aria-label={clip.kind === 'text' ? '复制文本' : '复制图片'}
+                          onClick={() => void copyFromList(clip)}
+                        >
+                          <Icon name={isCopied ? 'check' : 'copy'} /><span>{isCopied ? '已复制' : '复制'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-danger quick-delete"
+                          aria-label={clip.kind === 'text' ? '删除文本' : '删除图片'}
+                          onClick={() => void handleDeleteClip(clip.id)}
+                        >
+                          <Icon name="trash" /><span>删除</span>
+                        </button>
+                      </div>
                     </article>
                   );
                 })
@@ -1560,13 +1647,11 @@ export function App() {
 
                   {detailClip.kind === 'text' ? (
                     <pre className="detail-text-body" data-testid="detail-text-body">
-                      {privacyMasked ? '••••••••（页面隐藏已遮蔽）' : detailClip.text}
+                      {detailClip.text}
                     </pre>
                   ) : (
                     <div className="detail-image-stage">
-                      {privacyMasked ? (
-                        <span style={{ color: 'var(--ink-muted)' }}>页面隐藏，预览已遮蔽</span>
-                      ) : loadingDetailImage ? (
+                      {loadingDetailImage ? (
                         <span style={{ color: 'var(--ink-muted)' }}>正在解密加载大图…</span>
                       ) : detailImageUrl ? (
                         <img
@@ -1589,18 +1674,8 @@ export function App() {
         </div>
       </div>
 
-      {/* Privacy veil when page is hidden / re-verifying session */}
-      {(privacyMasked || verifyingResume) && (
-        <div className="privacy-veil" role="status" data-testid="privacy-veil">
-          <div className="privacy-veil-card">
-            <h2 style={{ margin: '0 0 8px', fontSize: 16 }}>
-              {verifyingResume ? '正在校验登录态与记录有效期…' : '预览已遮蔽'}
-            </h2>
-            <p style={{ margin: 0, fontSize: 13, color: 'var(--ink-secondary)' }}>
-              页面切入后台时自动隐藏正文与图片预览，返回前台后重新校验登录状态。
-            </p>
-          </div>
-        </div>
+      {privacyMasked && (
+        <div className="privacy-veil" role="status" data-testid="privacy-veil">预览已遮蔽</div>
       )}
 
       {/* Native Self-Service Change Password Dialog */}

@@ -1,3 +1,4 @@
+import { ACCOUNT_MARKER } from '../syncManager';
 import { Mark, Icon } from './Symbols';
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import {
@@ -113,6 +114,13 @@ export function AdminConsole() {
         deviceAlias: adminDeviceAlias.trim() || '管理员设备',
         signInToPersonalSpace: signInAfterRecovery,
       });
+      if (res.signedIn && adminSession) {
+        try {
+          localStorage.setItem(ACCOUNT_MARKER, adminSession.admin.id);
+        } catch {
+          // Storage may be unavailable. Requests still carry the expected user.
+        }
+      }
       recoveryDialog.current?.close();
       setAdminNewPw('');
       await loadAll();

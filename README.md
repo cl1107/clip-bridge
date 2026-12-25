@@ -28,7 +28,7 @@
 - **应用层加密与图片安全**：
   - 正文、缩略图、主图均使用 Worker Secret `CLIP_ENC_KEYS` 托管的版本化密钥（HKDF + AES-GCM-256）和独立随机 96-bit nonce 加密，AAD 绑定 `userId|clipId|blobKind|expiresAt`（升级迁移完全兼容历史密文）。
   - 浏览器解码前校验 10 MiB / 1600 万像素上限，Canvas 重绘去 EXIF/GPS 并压缩（长边 ≤ 2560 px、主图 ≤ 1 MiB、缩略图 ≤ 32 KiB），二进制 `multipart/form-data` 上传；服务端严格校验静态 PNG/JPEG/WebP 魔数与尺寸（拒绝 SVG、GIF、APNG、动态 WebP 及伪装文件）。
-  - 前端本地拦截疑似私钥、令牌、密码及数据库连接串；后台隐藏页面立即遮蔽预览，返回前台先校验登录和有效期；退出或登录失效立即清屏、撤销 Object URL 并清理存储。
+  - 前端本地拦截疑似私钥、令牌、密码及数据库连接串；后台隐藏页面立即遮蔽预览，返回前台立即检查本地账号与有效期，按原轮询周期静默同步；退出或登录失效立即清屏、撤销 Object URL 并清理存储。
 
 ---
 

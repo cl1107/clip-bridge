@@ -210,6 +210,13 @@ export class ClipBridgeApi {
     return this.applySession((await response.json()) as SessionResponse);
   }
 
+  // Inspect a possibly renewed deadline without replacing the current identity.
+  async inspectSession(): Promise<SessionResponse> {
+    const response = await this.request('/api/v1/session', { method: 'GET' }, 0, 'background');
+    if (!response.ok) throw await parseErrorResponse(response);
+    return (await response.json()) as SessionResponse;
+  }
+
   async getSync(): Promise<SyncResponse> {
     const response = await this.request('/api/v1/sync', { method: 'GET' }, 0, 'background');
     if (!response.ok) {

@@ -1,6 +1,8 @@
 import { POLLING } from '../shared/constants';
 import type { SyncMode, SyncResponse } from '../shared/types';
 
+export const ACCOUNT_MARKER = 'clip-bridge:session-marker';
+
 type TabSyncMessage =
   | { readonly type: 'leader_ping'; readonly tabId: string; readonly ts: number }
   | { readonly type: 'sync_state'; readonly tabId: string; readonly payload: SyncResponse }
@@ -25,6 +27,8 @@ export class TabSyncCoordinator {
   private leaderTabId: string | null = null;
   private pollTimer: number | null = null;
   private destroyed = false;
+  private polling = false;
+  private lastPollMs = Date.now();
 
   constructor(userId: string, callbacks: SyncCoordinatorCallbacks) {
     this.callbacks = callbacks;
@@ -45,6 +49,7 @@ export class TabSyncCoordinator {
             this.lastLeaderHeartbeatMs = Date.now();
             break;
           case 'sync_state':
+            this.lastPollMs = Date.now();
             this.leaderTabId = msg.tabId;
             this.lastLeaderHeartbeatMs = Date.now();
             this.callbacks.onRemoteSyncState(msg.payload);
@@ -121,7 +126,6 @@ export class TabSyncCoordinator {
     const visible = document.visibilityState === 'visible';
     this.callbacks.onVisibilityChange(visible);
     if (visible) {
-      this.lastActivityMs = Date.now();
       this.scheduleNextPoll();
     } else if (this.pollTimer !== null) {
       window.clearTimeout(this.pollTimer);
@@ -153,7 +157,7 @@ export class TabSyncCoordinator {
   }
 
   private scheduleNextPoll(): void {
-    if (this.destroyed) return;
+    if (this.destroyed || this.polling) return;
     if (this.pollTimer !== null) {
       window.clearTimeout(this.pollTimer);
       this.pollTimer = null;
@@ -164,11 +168,14 @@ export class TabSyncCoordinator {
       return;
     }
 
+    // Keep the original deadline across visibility changes.
+    const delay = Math.max(0, this.lastPollMs + intervalMs - Date.now());
     this.pollTimer = window.setTimeout(async () => {
       if (this.destroyed || document.visibilityState !== 'visible') {
         return;
       }
 
+      this.lastPollMs = Date.now();
       if (this.shouldThisTabPoll(intervalMs)) {
         this.channel?.postMessage({
           type: 'leader_ping',
@@ -176,13 +183,19 @@ export class TabSyncCoordinator {
           ts: Date.now(),
         } satisfies TabSyncMessage);
 
-        const result = await this.callbacks.onPollNeeded();
-        if (result && !this.destroyed) {
-          this.broadcastSyncState(result);
+        this.polling = true;
+        try {
+          const result = await this.callbacks.onPollNeeded();
+          if (result && !this.destroyed) this.broadcastSyncState(result);
+        } finally {
+          this.polling = false;
+          this.lastPollMs = Date.now();
+          this.scheduleNextPoll();
         }
+        return;
       }
 
       this.scheduleNextPoll();
-    }, intervalMs);
+    }, delay);
   }
 }

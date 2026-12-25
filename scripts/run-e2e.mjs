@@ -447,13 +447,38 @@ async function main() {
     await pageA1.getByRole('button', { name: '复制图片' }).click();
     await pageA1.waitForFunction(() => window.copiedPngBytes > 0);
     await pageA1.waitForSelector('.quick-copy.copied:has-text("已复制")');
+    for (const colorScheme of ['light', 'dark']) {
+      await pageA1.emulateMedia({ colorScheme });
+      const copied = await pageA1.locator('.quick-copy.copied').evaluate(el => [
+        getComputedStyle(el).backgroundColor, getComputedStyle(el).color, getComputedStyle(el.querySelector('svg')).color,
+      ]);
+      assert(copied.join('|') === 'rgb(0, 145, 255)|rgb(255, 255, 255)|rgb(255, 255, 255)', 'Copied state ' + colorScheme);
+    }
     const longCode = 'const example = "' + '示例'.repeat(1000) + '";';
     await pageA1.fill('textarea', longCode);
     await pageA1.press('textarea', 'Control+Enter');
     const longRow = pageA1.locator('article').filter({ hasText: 'const example' });
     await longRow.locator('.quick-copy').click();
     await pageA1.waitForFunction((text) => window.copiedText === text, longCode);
-    await pageA1.setViewportSize({ width: 320, height: 640 });
+    assert(await pageA1.locator('dialog[open]').count() === 0, 'Quick copy does not open details');
+    for (const [width, height] of [[1280, 800], [390, 844], [320, 640]]) {
+      await pageA1.setViewportSize({ width, height });
+      assert(await pageA1.evaluate(() => {
+        const rect = el => el.getBoundingClientRect();
+        const writer = rect(document.querySelector('.writer'));
+        const history = rect(document.querySelector('.history'));
+        return writer.bottom <= history.top && Math.abs(writer.width - history.width) < 1 &&
+          document.documentElement.scrollWidth <= innerWidth &&
+          [...document.querySelectorAll('.clip-card')].every(row => {
+            const content = rect(row.querySelector('.clip-open'));
+            const copy = rect(row.querySelector('.quick-copy'));
+            const remove = rect(row.querySelector('.quick-delete'));
+            return copy.left >= content.right && remove.left > copy.right && remove.right <= innerWidth &&
+              Math.abs(copy.y - remove.y) < 1 &&
+              (innerWidth > 760 || Math.min(copy.width, remove.width, copy.height, remove.height) >= 44);
+          });
+      }), 'Stacked workspace and paired actions at ' + width);
+    }
     await longRow.locator('.clip-open').press('Enter');
     await pageA1.waitForSelector('dialog.detail-panel[open] .detail-text-body');
     assert(await pageA1.evaluate(() => document.documentElement.scrollWidth <= 320 &&
@@ -462,6 +487,23 @@ async function main() {
     await pageA1.getByRole('button', { name: '删除', exact: true }).click();
     await pageA1.keyboard.press('Escape');
     assert(await longRow.isVisible(), 'Cancel deletion keeps the clip');
+    const deletes = [];
+    pageA1.on('request', req => {
+      if (req.method() === 'DELETE') deletes.push(new URL(req.url()).pathname);
+    });
+    const deleteLong = longRow.getByRole('button', { name: '删除文本' });
+    pageA1.once('dialog', dialog => dialog.dismiss());
+    await deleteLong.click();
+    assert(deletes.length === 0 && await longRow.isVisible(), 'Cancel quick delete leaves the row intact');
+    const target = (await longRow.getAttribute('data-testid')).slice('clip-item-'.length);
+    pageA1.once('dialog', dialog => dialog.accept());
+    await deleteLong.click();
+    await longRow.waitFor({ state: 'detached' });
+    assert(deletes.length === 1 && deletes[0] === '/api/v1/clips/' + target, 'Deleted only the selected clip');
+    assert(await pageA1.locator('dialog[open]').count() === 0, 'Quick delete does not open details');
+    await pageA1.reload({ waitUntil: 'networkidle' });
+    for (const id of aliceClipIds) await pageA1.getByTestId('clip-item-' + id).waitFor();
+    assert(await pageA1.locator('.clip-card').count() === 2, 'Original text and image survive reload');
     await pageA1.setViewportSize({ width: 1280, height: 800 });
 
     // Multi-tab check: open second tab in ctxA1 and verify logout broadcasts cleanly
@@ -495,6 +537,85 @@ async function main() {
     await pageA2.setViewportSize({ width: 390, height: 844 });
     await pageA2.waitForSelector('button.mobile-back-btn:visible');
     await pageA2.click('button.mobile-back-btn');
+
+    // Playwright emulates foreground focus. Drive both visibility properties
+    // together to cover background pauses and a delayed passive sync deterministically.
+    const resumePage = pageA2;
+    await resumePage.clock.install();
+    await resumePage.reload({ waitUntil: 'networkidle' });
+    await resumePage.getByRole('radio', { name: '文本' }).click();
+    await resumePage.waitForSelector('.clip-type.image', { state: 'hidden' });
+    await resumePage.fill('textarea', '未发送的演示草稿');
+    for (const colorScheme of ['light', 'dark']) {
+      await resumePage.emulateMedia({ colorScheme });
+      const colors = await resumePage.evaluate(() => {
+        const style = selector => getComputedStyle(document.querySelector(selector));
+        return [style('.lens').backgroundColor, style('[aria-checked=true]').color,
+          style('[data-testid=send-button]').backgroundColor, style('[data-testid=send-button]').color,
+          style('[data-testid=send-button] svg').color];
+      });
+      const blue = 'rgb(0, 145, 255)';
+      const white = 'rgb(255, 255, 255)';
+      assert(colors.join() === [blue, white, blue, white, white].join(), colorScheme + ' solid controls: ' + colors);
+    }
+    let sessions = 0;
+    let syncs = 0;
+    let release;
+    const delayed = new Promise(resolve => { release = resolve; });
+    resumePage.on('request', req => { if (req.url().endsWith('/api/v1/session')) sessions++; });
+    await resumePage.route('**/api/v1/sync', async route => {
+      syncs++;
+      assert(route.request().headers()['x-clip-activity'] === 'background', 'Resume must not renew');
+      await delayed;
+      await route.continue();
+    });
+    const visible = show => resumePage.evaluate(value => {
+      Object.defineProperties(document, {
+        hidden: { configurable: true, value: !value },
+        visibilityState: { configurable: true, value: value ? 'visible' : 'hidden' },
+      });
+      document.dispatchEvent(new Event('visibilitychange'));
+      return !!document.querySelector('.privacy-veil');
+    }, show);
+    await resumePage.setViewportSize({ width: 390, height: 420 });
+    const scrollBefore = await resumePage.evaluate(() => { scrollTo(0, 80); return scrollY; });
+    for (let i = 0; i < 5; i++) {
+      assert(await visible(false), 'Hidden page is masked');
+      assert(!await visible(true), 'No foreground veil');
+    }
+    assert(await resumePage.evaluate(() => document.activeElement === document.querySelector('textarea')), 'Draft focus retained');
+    assert(scrollBefore > 0 && await resumePage.evaluate(() => scrollY) === scrollBefore, 'Scroll retained');
+    assert(syncs === 0 && sessions === 0, 'Rapid returns add no requests');
+    await resumePage.locator('.clip-open').first().click();
+    await resumePage.waitForSelector('.detail-text-body');
+    await visible(false);
+    assert(await resumePage.locator('.detail-panel').evaluate(el => getComputedStyle(el).opacity === '0'), 'Modal is protected');
+    await resumePage.clock.fastForward(20000);
+    assert(syncs === 0, 'No hidden polls');
+    assert(!await visible(true), 'Resume immediately before slow poll');
+    const poll = resumePage.waitForRequest('**/api/v1/sync');
+    await resumePage.clock.fastForward(50);
+    await poll;
+    for (let i = 0; i < 3; i++) {
+      await visible(false);
+      assert(!await visible(true), 'No wait on in-flight poll');
+    }
+    await resumePage.clock.fastForward(17000);
+    assert(syncs === 1 && sessions === 0, 'Single sync in flight');
+    const response = resumePage.waitForResponse('**/api/v1/sync');
+    release();
+    await response;
+    assert(await resumePage.locator('dialog.detail-panel[open]').count() === 1, 'Detail survives');
+    await resumePage.keyboard.press('Escape');
+    assert(await resumePage.inputValue('textarea') === '未发送的演示草稿', 'Draft retained');
+    assert(await resumePage.getByRole('radio', { name: '文本' }).isChecked(), 'Filter retained');
+    await visible(false);
+    await resumePage.clock.fastForward(2 * 86400000);
+    assert(await resumePage.locator('.clip-card').count() === 0, 'Expired records pruned locally');
+    await resumePage.clock.fastForward(6 * 86400000);
+    await visible(true);
+    await resumePage.waitForSelector('[data-testid=login-submit]');
+    assert(await resumePage.locator('.clip-card').count() === 0, 'Expired session clears clips');
 
     // 5. Bob Browser C: logs in, changes password, creates clip, cannot access Alice's clips or /admin/api/*
     const ctxBob = await browser.newContext({ viewport: { width: 1280, height: 800 } });
@@ -549,6 +670,13 @@ async function main() {
     await pageBob.fill('[data-testid="force-confirm-password"]', 'BobAfterReset!2026');
     await pageBob.click('[data-testid="force-change-pw-submit"]');
     await pageBob.waitForSelector('text=Bob 自己的私有内容');
+
+    // A different account marker must invalidate the older tab without a poll.
+    const switchTab = await ctxBob.newPage();
+    await switchTab.goto(serverOrigin + '/index.html', { waitUntil: 'networkidle' });
+    await switchTab.evaluate(() => localStorage.setItem('clip-bridge:session-marker', 'another-demo-user'));
+    await pageBob.waitForSelector('[data-testid=login-submit]');
+    assert(await pageBob.locator('.clip-card').count() === 0, 'Old account cleared after identity change');
 
     // 7. Logout broadcast across Alice's two tabs + zero content in localStorage/sessionStorage
     const storageCheck = await pageA1.evaluate(() => ({

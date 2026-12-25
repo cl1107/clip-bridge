@@ -31,7 +31,6 @@ a { text-underline-offset: 4px; }
   font-weight: 550;
   text-decoration: none;
   white-space: nowrap;
-  transition: background .15s, border-color .15s;
 }
 .btn-sm { font-size: 13px; min-height: 34px; padding: 6px 11px; }
 .banner { border-radius: 10px; padding: 12px 15px; margin: 12px 0; overflow-wrap: anywhere; }
@@ -114,7 +113,11 @@ a { text-underline-offset: 4px; }
 .clip-meta { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-top: 7px; }
 .clip-meta span { display: inline-flex; align-items: center; gap: 4px; overflow-wrap: anywhere; }
 .clip-meta svg { width: 14px; }
-.quick-copy { position: relative; flex: none; }
+.clip-actions { display: flex; position: relative; flex: none; align-items: center; gap: 8px; }
+.clip-actions .quick-delete { background: transparent; min-height: 42px; }
+.clip-actions .quick-delete:hover { background: color-mix(in srgb, var(--danger-ink) 10%, transparent); }
+.clip-actions .quick-delete:hover:not(:disabled) { box-shadow: none; }
+.clip-actions .btn { scroll-margin-block: 90px 110px; }
 .empty-feed-card { text-align: center; padding: 52px 18px; }
 .empty-feed-card svg { width: 34px; height: 34px; }
 .empty-feed-card h3 { margin: 10px 0 4px; }
@@ -206,7 +209,7 @@ dialog.detail-panel, dialog.sessions-dialog { width: min(820px,96vw); }
   .brand-mark { width: 32px; }
   .brand-group, .account-controls { gap: 6px; }
   .topbar .brand-title { font-size: 18px; }
-  .topbar .brand-subtitle, .shortcut-hint, .clip-meta .size, .clip-card > svg, .quick-copy span { display: none; }
+  .topbar .brand-subtitle, .shortcut-hint, .clip-meta .size, .clip-actions span { display: none; }
   .account-btn span { max-width: 31vw; }
   .account-controls:has(a) .account-btn span { display: none; }
   .admin .account-pill { font-size: 12px; max-width: 32vw; }
@@ -230,7 +233,9 @@ dialog.detail-panel, dialog.sessions-dialog { width: min(820px,96vw); }
   .clip-text-preview { font-size: 15px; }
   .multiline { font-size: 13px; }
   .clip-meta { gap: 2px 8px; font-size: 12px; }
-  .quick-copy { width: 42px; padding: 0; }
+  .clip-actions { gap: 4px; }
+  .clip-actions .btn { width: 44px; min-height: 44px; padding: 0; }
+  .clip-actions svg { width: 19px; height: 19px; }
   .gate-card { padding: 28px 22px; gap: 20px; }
   .form-input { font-size: 16px; }
   .admin-stats-grid { padding-block: 16px; gap: 20px 0; }
@@ -267,29 +272,26 @@ dialog.detail-panel, dialog.sessions-dialog { width: min(820px,96vw); }
 .page-heading h2 { font-size: 30px; font-weight: 650; }
 .sync { font-size: 14px; }
 .sync .btn, .page-heading .btn { border: 1px solid var(--line); }
-.desk { display: grid; grid-template-columns: minmax(394px, 38fr) minmax(0,62fr); gap: 28px; align-items: start; }
-.writer { position: relative; }
+.desk { display: grid; grid-template-columns: minmax(0, 1fr); gap: 26px; }
+
 .composer-card {
   border-radius: 25px;
 
   padding: 22px 22px 18px;
 }
-.compose-title { order: -2; display: flex; align-items: center; gap: 9px; font-size: 18px; }
-.composer-textarea { margin-block: 18px; min-height: clamp(160px,24vh,315px); max-height: 48dvh; }
+.composer-textarea { margin-bottom: 8px; min-height: 76px; max-height: 48dvh; }
 .composer-notice-row { margin: 0; }
 .composer-actions { margin: 12px 0 0; padding: 9px 10px; border-radius: 30px; gap: 4px; }
 .composer-left-tools label { padding-left: 8px; }
 .composer-left-tools .btn { padding-inline: 7px; }
 .composer-right-tools .btn { min-width: 84px; min-height: 42px; }
 .composer-left-tools .btn, .ttl-select { min-height: 40px; }
-.shortcut-hint { position: absolute; right: 22px; top: 26px; }
 .quota-meter { margin: 22px 10px; font-size: 13px; }
 .quota-track { height: 5px; margin-top: 10px; }
 .toolbar-bar { margin: 0 0 14px; gap: 12px; }
 .recent { margin: 0 auto 0 2px; font-size: 20px; }
 .feed-column, .admin-table-wrap { border-radius: 23px; }
-.clip-card { padding: 22px; gap: 16px; }
-.clip-card > svg { display: none; }
+.clip-card { padding: 16px 20px; gap: 16px; }
 .clip-type { border-radius: 15px; width: 50px; height: 50px; }
 .clip-thumb-frame { overflow: hidden; }
 .clip-text-preview { font-weight: 500; }
@@ -313,8 +315,25 @@ dialog.detail-panel, dialog.sessions-dialog { width: min(820px,96vw); }
 dialog.app-dialog { border-radius: 28px; }
 dialog.app-dialog::backdrop { backdrop-filter: none; }
 .toast-pill { z-index: 5; }
-@media (min-width: 981px) and (min-height: 720px) {
-  .writer { position: sticky; top: 100px; }
+@media (min-width: 761px) {
+  .app-shell:not(.admin) { width: min(960px, 92%); }
+  .desk .writer { background: var(--group); border-radius: 20px; }
+  .writer .composer-card { padding: 18px 20px 12px; border-radius: 20px 20px 0 0; }
+  .writer .composer-actions {
+    margin: 0 16px;
+    padding: 10px 0;
+    border: 0;
+    border-top: 1px solid var(--line);
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+  .app-shell:not(.admin) .page-heading { margin: 22px 2px 16px; }
+  .toolbar-bar .recent { margin-right: 10px; }
+  .toolbar-bar .quota-meter { margin: 0 6px 0 auto; }
+  .toolbar-bar .quota-track { margin-top: 4px; height: 3px; }
 }
 @media (max-width: 1120px) {
   .admin-table td:last-child { width: auto; }
@@ -323,9 +342,6 @@ dialog.app-dialog::backdrop { backdrop-filter: none; }
   .stat-card:nth-child(even) { border-left: 1px solid var(--line); }
 }
 @media (max-width: 980px) {
-  .desk { display: flex; flex-direction: column; gap: 24px; }
-  .writer, .history { width: 100%; }
-  .composer-textarea { min-height: 90px; }
   .quota-meter { margin: 14px 6px 0; }
   .quota-track { margin-top: 5px; }
   .login-fields, .identity { padding: 32px; }
@@ -343,7 +359,6 @@ dialog.app-dialog::backdrop { backdrop-filter: none; }
   .sync { font-size: 12px; }
   .sync .btn { padding: 0 9px; min-height: 38px; }
   .sync .btn svg { display: none; }
-  .compose-title, .shortcut-hint { display: none; }
   .composer-card { border-radius: 20px; padding: 16px 13px; }
   .composer-textarea { margin: 0 0 8px; min-height: 78px; resize: none; }
   .composer-actions { margin-top: 8px; padding: 5px; gap: 0; }
@@ -357,12 +372,19 @@ dialog.app-dialog::backdrop { backdrop-filter: none; }
   .composer-left-tools .btn, .ttl-select { min-height: 44px; padding-inline: 5px; }
   .composer-right-tools .btn { min-width: 72px; min-height: 44px; }
   .quota-meter { font-size: 12px; }
-  .toolbar-bar { display: flex; gap: 4px; margin-bottom: 10px; }
+  .toolbar-bar { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 10px; }
+  .toolbar-bar .quota-meter { order: -1; flex-basis: 100%; margin: 0 4px 12px; }
+  .desk { gap: 14px; }
   .recent { font-size: 17px; flex: none; }
   .status-cluster .btn { padding: 0 4px; font-size: 12px; gap: 3px; }
-  .clip-card { gap: 9px; padding: 16px 12px; }
+  .clip-card { gap: 8px; padding: 11px 8px 11px 12px; }
+  .clip-type.link + .clip-open .clip-text-preview {
+    display: block;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
   .clip-type { width: 36px; height: 40px; border-radius: 11px; }
-  .clip-meta { font-size: 12px; gap: 2px 6px; }
+  .clip-meta { font-size: 12px; gap: 2px 6px; margin-top: 5px; }
   .clip-meta span + span:before { margin: 0; }
   .clip-meta span:last-child { margin: 0; }
   .quick-copy { min-width: 44px; min-height: 44px; }
@@ -384,6 +406,7 @@ dialog.app-dialog::backdrop { backdrop-filter: none; }
   .status-cluster svg { display: none; }
   .clip-type:has(> svg) { display: grid; width: 28px; height: 34px; }
   .clip-meta span:last-child { flex-basis: 100%; }
+  .clip-card { gap: 6px; padding-inline: 8px 4px; }
   .composer-right-tools .btn { min-width: 58px; }
   .admin-row-actions { gap: 1px; }
   .admin-row-actions .btn { padding-inline: 4px; }
@@ -446,18 +469,24 @@ dialog.app-dialog::backdrop { backdrop-filter: none; }
     --lens-shadow: inset 0 1px 1px #ffffff40, inset 0 -1px 1px #ffffff0f, 0 10px 28px #0006;
   }
 }
-::selection { background: var(--accent); color: #000; }
+::selection { background: var(--accent); color: #fff; }
 button, textarea, input, select, dialog { color: inherit; }
 button, textarea, select { background: transparent; }
 option { background: var(--group); }
 ::placeholder { color: var(--ink-muted); }
 :focus-visible, .form-input:focus { outline: 2px solid var(--accent); outline-offset: 3px; }
 .composer-textarea:focus { outline: none; }
-.composer-card:focus-within, .drag-active { box-shadow: 0 0 0 2px var(--accent); }
+.drag-active { box-shadow: 0 0 0 2px var(--accent); }
+@media (min-width: 761px) {
+  .writer:has(.composer-textarea:focus) { box-shadow: 0 0 0 2px var(--accent); }
+}
+@media (max-width: 760px) {
+  .composer-card:focus-within { box-shadow: 0 0 0 2px var(--accent); }
+}
 a, .inline-link, .empty-feed-card svg { color: var(--action); }
 a { text-decoration-color: var(--accent); }
 .btn { border-radius: 20px; border-color: transparent; background: var(--control); color: var(--ink); }
-.btn-primary, .quick-copy.copied { background: var(--accent); color: #001221; font-weight: 650; }
+.btn-primary, .quick-copy.copied { background: var(--accent); color: #fff; font-weight: 650; }
 .btn:disabled { color: var(--ink-muted); background: var(--field); }
 .btn-primary:disabled { background: var(--tint); color: var(--ink-secondary); }
 .btn-danger, .btn-danger-solid, .over { color: var(--danger-ink); }
@@ -477,7 +506,7 @@ a { text-decoration-color: var(--accent); }
 .admin-row-actions .btn, .topbar .btn { background: transparent; }
 .sync .btn, .composer-left-tools .btn, .admin-row-actions .btn:not(.btn-danger),
 .topbar a, .quick-copy, .mobile-back-btn { color: var(--action); }
-.account-controls svg, .compose-title svg, .clip-type svg, .stat-label svg,
+.account-controls svg, .clip-type svg, .stat-label svg,
 .composer-left-tools svg, .quick-copy:not(.copied) svg, .inline-link svg { color: var(--accent); }
 .sync > span:before { background: #30c975; }
 .sync > .offline:before { background: #ff9f0a; }
@@ -516,7 +545,7 @@ dialog[aria-label="账号与设备"] .auth-form { gap: 8px; }
 .clip-meta span + span:before { background: var(--ink-muted); }
 .clip-meta span:first-child { color: var(--ink-secondary); }
 .quick-copy { background: var(--field); min-width: 94px; border-radius: 24px; }
-.quick-copy.copied { color: #001221; background: var(--accent); }
+.quick-copy.copied { color: #fff; background: var(--accent); }
 .clip-card + .clip-card { border: none; }
 .clip-card + .clip-card:before {
   content: ""; position: absolute; top: 0; right: 0; left: 87px; height: 1px; background: var(--line);
@@ -551,21 +580,21 @@ dialog[aria-label="账号与设备"] .auth-form { gap: 8px; }
   user-select: none; -webkit-user-select: none; touch-action: pan-y;
 }
 .filter-tabs button { height: 34px; border-radius: 24px; font-weight: 500; }
-.filter-tabs [aria-checked=true] { font-weight: 650; color: #001221; }
+.filter-tabs [aria-checked=true] { font-weight: 650; color: #fff; }
 .lens {
   position: absolute; inset: 3px auto 3px 3px; width: calc((100% - 6px) / 3);
   border-radius: 24px; background: var(--accent); z-index: -1;
   box-shadow: inset 0 1px 1px #ffffff80, 0 2px 6px #0002;
 }
 .sliding .lens { scale: 1.035 1.12; box-shadow: inset 0 1px 3px #fff9, 0 3px 10px #0004; }
-.sliding [aria-checked] { color: var(--ink); }
+.sliding [aria-checked] { color: #fff; }
 @media (hover: hover) {
   .clip-card:hover { background: var(--field); }
-  .btn:hover:not(:disabled) { filter: brightness(1.12); box-shadow: inset 0 0 0 1px var(--accent); }
+  .btn:hover:not(:disabled) { box-shadow: inset 0 0 0 1px var(--accent); }
 }
 @media (prefers-reduced-motion: no-preference) {
   .filter-tabs:not(.sliding) .lens { transition: transform .24s cubic-bezier(.2,.8,.22,1), scale .18s; }
-  .btn { transition: transform .15s, background-color .16s, box-shadow .15s; }
+  .btn { transition: transform .15s, box-shadow .15s; }
   .btn:active:not(:disabled) { transform: scale(.95); }
 }
 @media (max-width: 760px) {
@@ -583,3 +612,8 @@ dialog[aria-label="账号与设备"] .auth-form { gap: 8px; }
   .identity .brand-title { font-size: 27px; }
   .login-footnote { text-wrap: balance; }
 }
+
+/* Mask the top layer too, without dismissing dialogs or changing layout/focus. */
+.app-shell.masked > :not(.privacy-veil),
+.app-shell.masked dialog,
+.app-shell.masked dialog::backdrop { opacity: 0 !important; }
