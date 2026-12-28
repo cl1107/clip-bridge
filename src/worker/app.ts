@@ -239,9 +239,11 @@ async function buildUserSessionResponse(params: {
   readonly user: UserRow;
   readonly session: SessionRow;
   readonly nowMs: number;
+  readonly includeClips?: boolean;
   readonly getDbSizeOverride?: () => Promise<number | null>;
 }): Promise<SessionResponse> {
-  const [csrfToken, { siteStats, dbBytes }] = await Promise.all([
+  const shouldIncludeClips = Boolean(params.includeClips) && params.user.must_change_password === 0;
+  const [csrfToken, { siteStats, dbBytes }, initialClips] = await Promise.all([
     params.keyRing.createCsrfToken({
       scope: 'session',
       userId: params.user.id,
@@ -249,6 +251,17 @@ async function buildUserSessionResponse(params: {
       issuedAt: params.session.created_at,
     }),
     getSiteStatsWithDbSize(params.db, params.config, params.getDbSizeOverride),
+    shouldIncludeClips
+      ? listUserClips({
+          db: params.db,
+          userId: params.user.id,
+          kind: 'all',
+          cursor: null,
+          limit: LIMITS.DEFAULT_PAGE_SIZE,
+          nowMs: params.nowMs,
+          keyRing: params.keyRing,
+        })
+      : Promise.resolve(undefined),
   ]);
 
   const defaultTtl = normalizeUserTtl(params.user.default_ttl_seconds, DEFAULT_TTL_SECONDS);
@@ -276,6 +289,7 @@ async function buildUserSessionResponse(params: {
       defaultTtl,
       maxTtl,
     }),
+    ...(initialClips ? { initialClips } : {}),
   };
 }
 
@@ -645,6 +659,7 @@ export function createApp(deps: AppDeps = {}) {
           user: freshUser,
           session,
           nowMs,
+          includeClips: true,
           ...(deps.getDbSizeOverride ? { getDbSizeOverride: deps.getDbSizeOverride } : {}),
         });
 
@@ -709,6 +724,7 @@ export function createApp(deps: AppDeps = {}) {
       // Passive session inspection (NEVER renews idle sliding window!)
       if (pathname === '/api/v1/session') {
         if (method !== 'GET') throw new AppError(405, 'METHOD_NOT_ALLOWED', '不支持的请求方法。');
+        const withClips = url.searchParams.get('withClips') === '1';
         const body = await buildUserSessionResponse({
           db: env.DB,
           config,
@@ -716,6 +732,7 @@ export function createApp(deps: AppDeps = {}) {
           user,
           session: currentSession,
           nowMs,
+          includeClips: withClips,
           ...(deps.getDbSizeOverride ? { getDbSizeOverride: deps.getDbSizeOverride } : {}),
         });
         return jsonResponse(body);
@@ -777,6 +794,7 @@ export function createApp(deps: AppDeps = {}) {
           user: changed.user,
           session: changed.session,
           nowMs,
+          includeClips: true,
           ...(deps.getDbSizeOverride ? { getDbSizeOverride: deps.getDbSizeOverride } : {}),
         });
         return jsonResponse(

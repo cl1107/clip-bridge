@@ -1308,6 +1308,7 @@ async function rowToClipSummary(
       textCharCount: row.text_char_count ?? chars.length,
       textPreview: preview,
       textTruncated: truncated,
+      ...(row.payload_bytes <= LIMITS.TEXT_INLINE_MAX_BYTES ? { text } : {}),
       ttlSeconds,
       createdAt: row.created_at,
       expiresAt: row.expires_at,

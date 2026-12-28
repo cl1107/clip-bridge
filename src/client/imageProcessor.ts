@@ -34,14 +34,14 @@ function canvasToBlob(canvas: HTMLCanvasElement, mime: SupportedImageMime, quali
 }
 
 function hasTransparency(ctx: CanvasRenderingContext2D, width: number, height: number): boolean {
-  // Sample a bounded grid to detect alpha pixels quickly without heavy memory overhead
+  // Sample a bounded grid on the small thumbnail canvas to avoid multi-megabyte main-thread readback
   const stepX = Math.max(1, Math.floor(width / 64));
   const stepY = Math.max(1, Math.floor(height / 64));
   const data = ctx.getImageData(0, 0, width, height).data;
   for (let y = 0; y < height; y += stepY) {
     for (let x = 0; x < width; x += stepX) {
       const alpha = data[(y * width + x) * 4 + 3];
-      if (alpha !== undefined && alpha < 250) {
+      if (alpha !== undefined && alpha < 254) {
         return true;
       }
     }
@@ -157,24 +157,7 @@ export async function processImageForUpload(file: Blob): Promise<ProcessedImageB
     mainCtx.imageSmoothingQuality = 'high';
     mainCtx.drawImage(bitmap, 0, 0, targetWidth, targetHeight);
 
-    const transparent = headerCheck.mimeType !== 'image/jpeg' && hasTransparency(mainCtx, targetWidth, targetHeight);
-    const preferLossless = headerCheck.mimeType === 'image/png';
-
-    const mainEncoded = await encodeWithinLimit({
-      canvas: mainCanvas,
-      preferLossless,
-      transparent,
-      maxBytes: LIMITS.IMAGE_PROCESSED_MAX_BYTES,
-    });
-
-    if (!mainEncoded) {
-      throw new ImageProcessError(
-        'IMAGE_STILL_TOO_LARGE',
-        '压缩后主图仍超过 1 MiB 上限，请先裁剪或缩小尺寸；如需发送超大原图，首版暂不支持。',
-      );
-    }
-
-    // Generate thumbnail (<= 320px edge, <= 32 KiB)
+    // Prepare thumbnail canvas first (<= 320px edge) so we can detect alpha cheaply & encode in parallel
     const thumbScale = Math.min(1, LIMITS.THUMB_MAX_EDGE / Math.max(targetWidth, targetHeight));
     const thumbWidth = Math.max(1, Math.round(targetWidth * thumbScale));
     const thumbHeight = Math.max(1, Math.round(targetHeight * thumbScale));
@@ -190,12 +173,31 @@ export async function processImageForUpload(file: Blob): Promise<ProcessedImageB
     thumbCtx.imageSmoothingQuality = 'high';
     thumbCtx.drawImage(mainCanvas, 0, 0, thumbWidth, thumbHeight);
 
-    const thumbEncoded = await encodeWithinLimit({
-      canvas: thumbCanvas,
-      preferLossless: false,
-      transparent,
-      maxBytes: LIMITS.THUMB_MAX_BYTES,
-    });
+    const transparent =
+      headerCheck.mimeType !== 'image/jpeg' && hasTransparency(thumbCtx, thumbWidth, thumbHeight);
+    const preferLossless = headerCheck.mimeType === 'image/png';
+
+    const [mainEncoded, thumbEncoded] = await Promise.all([
+      encodeWithinLimit({
+        canvas: mainCanvas,
+        preferLossless,
+        transparent,
+        maxBytes: LIMITS.IMAGE_PROCESSED_MAX_BYTES,
+      }),
+      encodeWithinLimit({
+        canvas: thumbCanvas,
+        preferLossless: false,
+        transparent,
+        maxBytes: LIMITS.THUMB_MAX_BYTES,
+      }),
+    ]);
+
+    if (!mainEncoded) {
+      throw new ImageProcessError(
+        'IMAGE_STILL_TOO_LARGE',
+        '压缩后主图仍超过 1 MiB 上限，请先裁剪或缩小尺寸；如需发送超大原图，首版暂不支持。',
+      );
+    }
 
     if (!thumbEncoded) {
       throw new ImageProcessError('THUMB_TOO_LARGE', '缩略图压缩后仍超过 32 KiB，请裁剪图片后重试。');

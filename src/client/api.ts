@@ -202,8 +202,9 @@ export class ClipBridgeApi {
     return this.applySession((await response.json()) as SessionResponse);
   }
 
-  async getSession(): Promise<SessionResponse> {
-    const response = await fetchWithRetry('/api/v1/session', { method: 'GET' }, 1);
+  async getSession(options?: { readonly withClips?: boolean }): Promise<SessionResponse> {
+    const url = options?.withClips ? '/api/v1/session?withClips=1' : '/api/v1/session';
+    const response = await fetchWithRetry(url, { method: 'GET' }, 1);
     if (!response.ok) {
       throw await parseErrorResponse(response);
     }

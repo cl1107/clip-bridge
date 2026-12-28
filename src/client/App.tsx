@@ -1,3 +1,10 @@
+import {
+  useInfiniteQuery,
+  useMutation,
+  useQuery,
+  useQueryClient,
+  type InfiniteData,
+} from '@tanstack/react-query';
 import { flushSync } from 'react-dom';
 import { ClipFilter } from './components/ClipFilter';
 import { Mark, Icon } from './components/Symbols';
@@ -23,15 +30,20 @@ import {
 } from '../shared/constants';
 import type {
   ClipDetail,
+  ClipListResponse,
   ClipSummary,
+  ImageClipDetail,
   SessionResponse,
   SiteStatusSnapshot,
+  TextClipDetail,
+  TextClipSummary,
   UsageSnapshot,
 } from '../shared/types';
 import { ApiClientError, ClipBridgeApi, generateIdempotencyKey, type ActivityMode } from './api';
 import { LazyThumb } from './components/LazyThumb';
 import { LoginView } from './components/LoginView';
 import { ForcedPasswordChangeView } from './components/PasswordForms';
+import { useDialogLightDismiss } from './dialogDismiss';
 import {
   formatBytes,
   formatRemainingTtl,
@@ -39,18 +51,46 @@ import {
   formatTtlOption,
   utf8ByteLength,
 } from './format';
-import {
-  ImageProcessError,
-  convertBlobToPngForClipboard,
-  processImageForUpload,
-  type ProcessedImageBundle,
-} from './imageProcessor';
+import type { ProcessedImageBundle } from './imageProcessor';
+import { clipQueryKeys } from './queryClient';
 import { detectSuspectedSecrets } from './secretGuard';
 import { ACCOUNT_MARKER, TabSyncCoordinator } from './syncManager';
 
 type FilterKind = 'all' | 'text' | 'image';
 
+const EMPTY_ITEMS: readonly ClipSummary[] = [];
 const DEVICE_ALIAS_STORAGE_KEY = 'clip-bridge:device-alias';
+const SUPPORTS_FIELD_SIZING =
+  typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('field-sizing', 'content');
+
+let imageProcessorModulePromise: Promise<typeof import('./imageProcessor')> | null = null;
+function loadImageProcessor() {
+  if (!imageProcessorModulePromise) {
+    imageProcessorModulePromise = import('./imageProcessor');
+  }
+  return imageProcessorModulePromise;
+}
+
+function resolveInlineText(clip: TextClipSummary): string | null {
+  if (typeof clip.text === 'string') return clip.text;
+  if (!clip.textTruncated) return clip.textPreview;
+  return null;
+}
+
+function flattenPages(pages: readonly ClipListResponse[] | undefined): readonly ClipSummary[] {
+  if (!pages || pages.length === 0) return EMPTY_ITEMS;
+  const seen = new Set<string>();
+  const merged: ClipSummary[] = [];
+  for (const page of pages) {
+    for (const item of page.items) {
+      if (!seen.has(item.id)) {
+        seen.add(item.id);
+        merged.push(item);
+      }
+    }
+  }
+  return merged;
+}
 
 function readStoredDeviceAlias(): string {
   try {
@@ -82,6 +122,7 @@ function clearNonContentPreferences(): void {
 }
 
 export function App() {
+  const queryClient = useQueryClient();
   const apiRef = useRef<ClipBridgeApi | null>(null);
   if (!apiRef.current) {
     apiRef.current = new ClipBridgeApi();
@@ -116,18 +157,12 @@ export function App() {
 
   // Feed & filter state
   const [filterKind, setFilterKind] = useState<FilterKind>('all');
-  const [items, setItems] = useState<readonly ClipSummary[]>([]);
-  const [nextCursor, setNextCursor] = useState<string | null>(null);
-  const [loadingList, setLoadingList] = useState<boolean>(false);
-  const [loadingMore, setLoadingMore] = useState<boolean>(false);
+  const [deletingIds, setDeletingIds] = useState<ReadonlySet<string>>(() => new Set());
 
   // Detail & image state
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
-  const [detailClip, setDetailClip] = useState<ClipDetail | null>(null);
-  const [loadingDetail, setLoadingDetail] = useState<boolean>(false);
+  const [selectedClipSummary, setSelectedClipSummary] = useState<ClipSummary | null>(null);
   const [detailImageUrl, setDetailImageUrl] = useState<string | null>(null);
-  const [detailImageBlob, setDetailImageBlob] = useState<Blob | null>(null);
-  const [loadingDetailImage, setLoadingDetailImage] = useState<boolean>(false);
   const [detailFeedback, setDetailFeedback] = useState<{
     readonly tone: 'warn' | 'danger' | 'info';
     readonly text: string;
@@ -137,7 +172,6 @@ export function App() {
   const [thumbUrls, setThumbUrls] = useState<Readonly<Record<string, string>>>({});
   const thumbUrlsRef = useRef<Map<string, string>>(new Map());
   const thumbInflightRef = useRef<Set<string>>(new Set());
-  const detailImageUrlRef = useRef<string | null>(null);
   const stagedImageRef = useRef<ProcessedImageBundle | null>(null);
 
   // Privacy veil & UI modals
@@ -158,19 +192,30 @@ export function App() {
   const clearDialogRef = useRef<HTMLDialogElement | null>(null);
   const lightboxDialogRef = useRef<HTMLDialogElement | null>(null);
   const passwordDialogRef = useRef<HTMLDialogElement | null>(null);
+  const detailDialogDismissProps = useDialogLightDismiss(detailDialog);
+  const accountDialogDismissProps = useDialogLightDismiss(accountDialog);
+  const clearDialogDismissProps = useDialogLightDismiss(clearDialogRef);
+  const lightboxDialogDismissProps = useDialogLightDismiss(lightboxDialogRef);
+
   const coordinatorRef = useRef<TabSyncCoordinator | null>(null);
   const authGeneration = useRef(0);
   const offsetRef = useRef(0);
   offsetRef.current = serverOffsetMs;
-  const listGeneration = useRef(0);
   const revisionRef = useRef<number>(0);
   const filterKindRef = useRef<FilterKind>('all');
   const selectedClipIdRef = useRef<string | null>(null);
+  const userId = session?.user.id ?? '';
+  const userIdRef = useRef<string>('');
+  const nextListActivityRef = useRef<ActivityMode>('background');
+  const nextPageActivityRef = useRef<ActivityMode>('background');
+  const isAuthenticatedWorkspace =
+    authState === 'ready' && Boolean(session) && !session?.user.mustChangePassword;
 
   revisionRef.current = revision;
   filterKindRef.current = filterKind;
   selectedClipIdRef.current = selectedClipId;
   stagedImageRef.current = stagedImage;
+  userIdRef.current = userId;
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -182,15 +227,6 @@ export function App() {
     return () => window.clearTimeout(timer);
   }, [toast]);
 
-  const revokeDetailImageUrl = useCallback(() => {
-    if (detailImageUrlRef.current) {
-      URL.revokeObjectURL(detailImageUrlRef.current);
-      detailImageUrlRef.current = null;
-    }
-    setDetailImageUrl(null);
-    setDetailImageBlob(null);
-  }, []);
-
   const revokeAllObjectUrls = useCallback(() => {
     for (const url of thumbUrlsRef.current.values()) {
       URL.revokeObjectURL(url);
@@ -199,28 +235,32 @@ export function App() {
     thumbInflightRef.current.clear();
     setThumbUrls({});
 
-    revokeDetailImageUrl();
-
     if (stagedImageRef.current) {
       URL.revokeObjectURL(stagedImageRef.current.previewUrl);
       stagedImageRef.current = null;
     }
     setStagedImage(null);
-  }, [revokeDetailImageUrl]);
+  }, []);
+
+  const closeDetail = useCallback(() => {
+    selectedClipIdRef.current = null;
+    setSelectedClipId(null);
+    setSelectedClipSummary(null);
+    setDetailFeedback(null);
+  }, []);
 
   const wipeAllClientState = useCallback(
     (reason: string, isLogout = false) => {
       authGeneration.current++;
-      listGeneration.current++;
       revokeAllObjectUrls();
+      queryClient.clear();
       api.clearAuth();
       setSession(null);
       setUsage(null);
       setSiteStatus(null);
-      setItems([]);
-      setNextCursor(null);
       setSelectedClipId(null);
-      setDetailClip(null);
+      setSelectedClipSummary(null);
+      setDetailImageUrl(null);
       setDraftText('');
       setDraftIdempotencyKey(generateIdempotencyKey());
       setComposerFeedback(null);
@@ -232,15 +272,13 @@ export function App() {
       setPwConfirm('');
       setFilterKind('all');
       setOfflineBanner(null);
-      setLoadingList(false);
-      setLoadingMore(false);
       if (isLogout) {
         clearNonContentPreferences();
       }
       setAuthState('unauthenticated');
       setAuthErrorMessage(reason);
     },
-    [api, revokeAllObjectUrls],
+    [api, queryClient, revokeAllObjectUrls],
   );
 
   const handleApiFailure = useCallback(
@@ -267,136 +305,372 @@ export function App() {
     [wipeAllClientState],
   );
 
-  const loadClips = useCallback(
-    async (kind: FilterKind, cursor?: string | null, activity: ActivityMode = 'background') => {
+  const removeClipFromCache = useCallback(
+    (clipId: string) => {
+      const uid = userIdRef.current;
+      if (uid) {
+        queryClient.setQueriesData<InfiniteData<ClipListResponse, string | null>>(
+          { queryKey: clipQueryKeys.lists(uid) },
+          (old) => {
+            if (!old) return old;
+            let changed = false;
+            const pages = old.pages.map((page) => {
+              const kept = page.items.filter((item) => item.id !== clipId);
+              if (kept.length !== page.items.length) changed = true;
+              return kept.length === page.items.length ? page : { ...page, items: kept };
+            });
+            return changed ? { ...old, pages } : old;
+          },
+        );
+        queryClient.removeQueries({ queryKey: clipQueryKeys.detail(uid, clipId), exact: true });
+        queryClient.removeQueries({ queryKey: clipQueryKeys.image(uid, clipId), exact: true });
+        queryClient.removeQueries({ queryKey: clipQueryKeys.thumb(uid, clipId), exact: true });
+      }
+      const cachedThumb = thumbUrlsRef.current.get(clipId);
+      if (cachedThumb) {
+        URL.revokeObjectURL(cachedThumb);
+        thumbUrlsRef.current.delete(clipId);
+        setThumbUrls(Object.fromEntries(thumbUrlsRef.current.entries()));
+      }
+    },
+    [queryClient],
+  );
+
+  const seedInlineTextDetails = useCallback(
+    (uid: string, list: readonly ClipSummary[], serverTime: number) => {
+      for (const item of list) {
+        if (item.kind !== 'text') continue;
+        const fullText = resolveInlineText(item);
+        if (fullText !== null) {
+          const detail: TextClipDetail = { ...item, text: fullText };
+          queryClient.setQueryData(clipQueryKeys.detail(uid, item.id), {
+            clip: detail,
+            serverTime,
+          });
+        }
+      }
+    },
+    [queryClient],
+  );
+
+  const prependClipToCache = useCallback(
+    (
+      uid: string,
+      clip: ClipSummary,
+      meta: {
+        readonly revision: number;
+        readonly serverTime: number;
+        readonly usage: UsageSnapshot;
+      },
+    ) => {
+      const targets: FilterKind[] = ['all', clip.kind];
+      for (const kind of targets) {
+        queryClient.setQueryData<InfiniteData<ClipListResponse, string | null>>(
+          clipQueryKeys.list(uid, kind),
+          (old) => {
+            if (!old || old.pages.length === 0) return old;
+            const pages = old.pages.map((page, index) => {
+              const deduped = page.items.filter((item) => item.id !== clip.id);
+              if (index === 0) {
+                return {
+                  ...page,
+                  items: [clip, ...deduped],
+                  revision: meta.revision,
+                  serverTime: meta.serverTime,
+                  usage: meta.usage,
+                };
+              }
+              return deduped.length === page.items.length ? page : { ...page, items: deduped };
+            });
+            return { ...old, pages };
+          },
+        );
+      }
+    },
+    [queryClient],
+  );
+
+  const fetchClipsPage = useCallback(
+    async (kind: FilterKind, pageParam: string | null) => {
       const owner = authGeneration.current;
-      const generation = ++listGeneration.current;
-      const append = Boolean(cursor);
-      if (append) {
-        setLoadingMore(true);
+      const activity =
+        pageParam === null ? nextListActivityRef.current : nextPageActivityRef.current;
+      if (pageParam === null) {
+        nextListActivityRef.current = 'background';
       } else {
-        setLoadingList(true);
+        nextPageActivityRef.current = 'background';
       }
 
       try {
         const res = await api.listClips({
           kind,
-          cursor: cursor ?? null,
+          cursor: pageParam,
           limit: LIMITS.DEFAULT_PAGE_SIZE,
           activity,
         });
-        if (generation !== listGeneration.current) return false;
-        setOfflineBanner(null);
-        setServerOffsetMs(res.serverTime - Date.now());
-        setLastSyncedAt(Date.now());
-        setRevision(res.revision);
-        setUsage(res.usage);
-        setSiteStatus(res.siteStatus);
-        coordinatorRef.current?.setSyncMode(res.siteStatus.syncMode);
-
-        setItems((prev) => {
-          const nextItems = append ? [...prev, ...res.items] : [...res.items];
-          // Prune stale thumbnail URLs for items no longer present
-          const activeIds = new Set(nextItems.map((item) => item.id));
-          let revokedAny = false;
-          for (const [id, url] of thumbUrlsRef.current.entries()) {
-            if (!activeIds.has(id)) {
-              URL.revokeObjectURL(url);
-              thumbUrlsRef.current.delete(id);
-              revokedAny = true;
-            }
+        if (owner === authGeneration.current) {
+          setOfflineBanner(null);
+          setServerOffsetMs(res.serverTime - Date.now());
+          setLastSyncedAt(Date.now());
+          setRevision(res.revision);
+          setUsage(res.usage);
+          setSiteStatus(res.siteStatus);
+          coordinatorRef.current?.setSyncMode(res.siteStatus.syncMode);
+          if (userIdRef.current) {
+            seedInlineTextDetails(userIdRef.current, res.items, res.serverTime);
           }
-          if (revokedAny) {
-            setThumbUrls(Object.fromEntries(thumbUrlsRef.current.entries()));
-          }
-
-          // Close detail view if the selected item was deleted or expired
-          if (selectedClipIdRef.current && !activeIds.has(selectedClipIdRef.current)) {
-            setSelectedClipId(null);
-            setDetailClip(null);
-            revokeDetailImageUrl();
-          }
-          return nextItems;
-        });
-        setNextCursor(res.nextCursor);
-        return true;
+        }
+        return res;
       } catch (err) {
-        if (owner !== authGeneration.current) return false;
-        const msg = handleApiFailure(err, '加载记录列表失败。');
-        if (!(err instanceof ApiClientError && err.isAuthExpired)) {
-          showToast(msg);
+        if (owner === authGeneration.current) {
+          const msg = handleApiFailure(err, '加载记录列表失败。');
+          if (!(err instanceof ApiClientError && err.isAuthExpired)) {
+            showToast(msg);
+          }
         }
-        return false;
-      } finally {
-        if (generation === listGeneration.current) {
-          setLoadingList(false);
-          setLoadingMore(false);
-        }
+        throw err;
       }
     },
-    [api, handleApiFailure, revokeDetailImageUrl, showToast],
+    [api, handleApiFailure, seedInlineTextDetails, showToast],
   );
 
-  const openClipDetail = useCallback(
-    async (clip: ClipSummary) => {
-      selectedClipIdRef.current = clip.id;
-      setSelectedClipId(clip.id);
-      setDetailClip(null);
-      setDetailFeedback(null);
-      setLoadingDetail(true);
-      revokeDetailImageUrl();
+  const allClipsQuery = useInfiniteQuery({
+    queryKey: clipQueryKeys.list(userId, 'all'),
+    enabled: isAuthenticatedWorkspace,
+    initialPageParam: null as string | null,
+    staleTime: 60_000,
+    queryFn: ({ pageParam }) => fetchClipsPage('all', pageParam),
+    getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
+  });
 
-      try {
-        const { clip: full, serverTime } = await api.getClipDetail(clip.id);
-        if (selectedClipIdRef.current !== clip.id) return;
-        setServerOffsetMs(serverTime - Date.now());
-        setDetailClip(full);
-        setLoadingDetail(false);
+  // Only query filtered tabs from server when 'all' is paginated; otherwise filter locally in 0ms!
+  const needsFilteredFetch = filterKind !== 'all' && Boolean(allClipsQuery.hasNextPage);
 
-        if (full.kind === 'image') {
-          setLoadingDetailImage(true);
-          try {
-            const blob = await api.fetchClipBlob(full.id, 'image');
-            // Guard against rapid selection change while image was downloading
-            if (selectedClipIdRef.current !== full.id) {
-              return;
-            }
-            const url = URL.createObjectURL(blob);
-            detailImageUrlRef.current = url;
-            setDetailImageUrl(url);
-            setDetailImageBlob(blob);
-          } catch (imgErr) {
-            const msg = handleApiFailure(imgErr, '加载大图失败。');
-            setDetailFeedback({ tone: 'danger', text: msg });
-          } finally {
-            setLoadingDetailImage(false);
-          }
+  const filteredClipsQuery = useInfiniteQuery({
+    queryKey: clipQueryKeys.list(userId, filterKind),
+    enabled: isAuthenticatedWorkspace && needsFilteredFetch,
+    initialPageParam: null as string | null,
+    staleTime: 60_000,
+    queryFn: ({ pageParam }) => fetchClipsPage(filterKind, pageParam),
+    getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
+    placeholderData: (previousData) => {
+      if (previousData) return previousData;
+      if (filterKind !== 'all' && allClipsQuery.data) {
+        return {
+          ...allClipsQuery.data,
+          pages: allClipsQuery.data.pages.map((page) => ({
+            ...page,
+            items: page.items.filter((item) => item.kind === filterKind),
+            nextCursor: null,
+          })),
+        };
+      }
+      return undefined;
+    },
+  });
+
+  const allItems = useMemo(() => flattenPages(allClipsQuery.data?.pages), [allClipsQuery.data]);
+  const filteredItems = useMemo(
+    () => flattenPages(filteredClipsQuery.data?.pages),
+    [filteredClipsQuery.data],
+  );
+  const items = useMemo(() => {
+    if (filterKind === 'all') return allItems;
+    if (!needsFilteredFetch) {
+      return allItems.filter((item) => item.kind === filterKind);
+    }
+    return filteredItems;
+  }, [allItems, filterKind, filteredItems, needsFilteredFetch]);
+
+  const activeListQuery = needsFilteredFetch ? filteredClipsQuery : allClipsQuery;
+  const loadingList =
+    activeListQuery.isPending || (activeListQuery.isFetching && !activeListQuery.isFetchingNextPage);
+  const loadingMore = activeListQuery.isFetchingNextPage;
+  const hasMore = Boolean(activeListQuery.hasNextPage);
+
+  // Prune stale thumbnails and close detail if the selected clip disappeared from the active list
+  useEffect(() => {
+    if (!activeListQuery.data || activeListQuery.isPlaceholderData) return;
+    const activeIds = new Set(items.map((item) => item.id));
+    if (selectedClipIdRef.current && !activeIds.has(selectedClipIdRef.current)) {
+      closeDetail();
+    }
+    if (!allClipsQuery.isPlaceholderData && allClipsQuery.data) {
+      const allIds = new Set(allItems.map((item) => item.id));
+      let revokedAny = false;
+      for (const [id, url] of thumbUrlsRef.current.entries()) {
+        if (!allIds.has(id)) {
+          URL.revokeObjectURL(url);
+          thumbUrlsRef.current.delete(id);
+          revokedAny = true;
         }
+      }
+      if (revokedAny) {
+        setThumbUrls(Object.fromEntries(thumbUrlsRef.current.entries()));
+      }
+    }
+  }, [
+    activeListQuery.data,
+    activeListQuery.isPlaceholderData,
+    allClipsQuery.data,
+    allClipsQuery.isPlaceholderData,
+    allItems,
+    closeDetail,
+    items,
+  ]);
+
+  const refreshClips = useCallback(
+    async (activity: ActivityMode = 'background') => {
+      const uid = userIdRef.current;
+      if (!uid) return false;
+      nextListActivityRef.current = activity;
+      try {
+        await queryClient.invalidateQueries({
+          queryKey: clipQueryKeys.lists(uid),
+          refetchType: 'active',
+        });
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [queryClient],
+  );
+
+  const openClipDetail = useCallback((clip: ClipSummary) => {
+    selectedClipIdRef.current = clip.id;
+    setSelectedClipId(clip.id);
+    setSelectedClipSummary(clip);
+    setDetailFeedback(null);
+  }, []);
+
+  const prefetchClipDetail = useCallback(
+    (clip: ClipSummary) => {
+      if (!userId || clip.kind !== 'text' || resolveInlineText(clip) !== null) return;
+      void queryClient.prefetchQuery({
+        queryKey: clipQueryKeys.detail(userId, clip.id),
+        queryFn: () => api.getClipDetail(clip.id, 'background'),
+        staleTime: Infinity,
+      });
+    },
+    [api, queryClient, userId],
+  );
+
+  const selectedDetailInitialData = useMemo((): { readonly clip: ClipDetail; readonly serverTime: number } | undefined => {
+    if (!selectedClipSummary) return undefined;
+    if (selectedClipSummary.kind === 'text') {
+      const inlineText = resolveInlineText(selectedClipSummary);
+      if (inlineText !== null) {
+        const full: TextClipDetail = {
+          ...selectedClipSummary,
+          text: inlineText,
+        };
+        return { clip: full, serverTime: Date.now() + offsetRef.current };
+      }
+      return undefined;
+    }
+    const full: ImageClipDetail = {
+      ...selectedClipSummary,
+      imageUrl: `/api/v1/clips/${encodeURIComponent(selectedClipSummary.id)}/image`,
+      thumbUrl: `/api/v1/clips/${encodeURIComponent(selectedClipSummary.id)}/thumb`,
+    };
+    return { clip: full, serverTime: Date.now() + offsetRef.current };
+  }, [selectedClipSummary]);
+
+  const detailQuery = useQuery({
+    queryKey: clipQueryKeys.detail(userId, selectedClipId ?? ''),
+    enabled: isAuthenticatedWorkspace && Boolean(selectedClipId),
+    staleTime: Infinity,
+    initialData: selectedDetailInitialData,
+    queryFn: async () => {
+      const clipId = selectedClipId!;
+      const owner = authGeneration.current;
+      try {
+        const data = await api.getClipDetail(clipId);
+        if (owner === authGeneration.current) {
+          setServerOffsetMs(data.serverTime - Date.now());
+        }
+        return data;
       } catch (err) {
-        setLoadingDetail(false);
+        if (owner !== authGeneration.current) throw err;
         if (err instanceof ApiClientError && err.status === 404) {
-          setSelectedClipId(null);
-          setDetailClip(null);
-          setItems((prev) => prev.filter((item) => item.id !== clip.id));
+          removeClipFromCache(clipId);
+          if (selectedClipIdRef.current === clipId) {
+            closeDetail();
+          }
           showToast('该记录已过期或已被其他设备删除。');
-          return;
+          throw err;
         }
         const msg = handleApiFailure(err, '获取记录详情失败。');
         setDetailFeedback({ tone: 'danger', text: msg });
+        throw err;
       }
     },
-    [api, handleApiFailure, revokeDetailImageUrl, showToast],
-  );
+  });
+
+  const detailClip: ClipDetail | null = detailQuery.data?.clip ?? null;
+  const activeClip: ClipSummary | ClipDetail | null = detailClip ?? selectedClipSummary;
+  const isTruncatedTextLoading =
+    Boolean(selectedClipId) &&
+    activeClip?.kind === 'text' &&
+    !detailClip &&
+    detailQuery.isPending;
+
+  const detailImageQuery = useQuery({
+    queryKey: clipQueryKeys.image(userId, selectedClipId ?? ''),
+    enabled: isAuthenticatedWorkspace && Boolean(selectedClipId) && activeClip?.kind === 'image',
+    staleTime: Infinity,
+    queryFn: async () => {
+      const clipId = selectedClipId!;
+      const owner = authGeneration.current;
+      try {
+        return await api.fetchClipBlob(clipId, 'image');
+      } catch (err) {
+        if (owner !== authGeneration.current) throw err;
+        if (err instanceof ApiClientError && err.status === 404) {
+          removeClipFromCache(clipId);
+          if (selectedClipIdRef.current === clipId) {
+            closeDetail();
+          }
+          showToast('该记录已过期或已被其他设备删除。');
+          throw err;
+        }
+        const msg = handleApiFailure(err, '加载大图失败。');
+        setDetailFeedback({ tone: 'danger', text: msg });
+        throw err;
+      }
+    },
+  });
+
+  const detailImageBlob = detailImageQuery.data ?? null;
+  const loadingDetailImage = detailImageQuery.isPending;
+
+  useEffect(() => {
+    if (!detailImageBlob) {
+      setDetailImageUrl(null);
+      return;
+    }
+    const url = URL.createObjectURL(detailImageBlob);
+    setDetailImageUrl(url);
+    return () => {
+      URL.revokeObjectURL(url);
+    };
+  }, [detailImageBlob]);
 
   const requestThumbnail = useCallback(
     async (clipId: string) => {
-      if (thumbUrlsRef.current.has(clipId) || thumbInflightRef.current.has(clipId)) {
+      const uid = userIdRef.current;
+      if (!uid || thumbUrlsRef.current.has(clipId) || thumbInflightRef.current.has(clipId)) {
         return;
       }
       const owner = authGeneration.current;
       thumbInflightRef.current.add(clipId);
       try {
-        const blob = await api.fetchClipBlob(clipId, 'thumb');
+        const blob = await queryClient.fetchQuery({
+          queryKey: clipQueryKeys.thumb(uid, clipId),
+          queryFn: () => api.fetchClipBlob(clipId, 'thumb'),
+          staleTime: Infinity,
+        });
         if (owner !== authGeneration.current) return;
         const url = URL.createObjectURL(blob);
         thumbUrlsRef.current.set(clipId, url);
@@ -404,7 +678,7 @@ export function App() {
       } catch (err) {
         if (owner !== authGeneration.current) return;
         if (err instanceof ApiClientError && err.status === 404) {
-          setItems((prev) => prev.filter((item) => item.id !== clipId));
+          removeClipFromCache(clipId);
         } else {
           handleApiFailure(err, '加载缩略图失败。');
         }
@@ -412,32 +686,68 @@ export function App() {
         thumbInflightRef.current.delete(clipId);
       }
     },
-    [api, handleApiFailure],
+    [api, handleApiFailure, queryClient, removeClipFromCache],
   );
+
+  // Eagerly fetch thumbnails for the first few visible image clips without waiting for IntersectionObserver
+  useEffect(() => {
+    if (!isAuthenticatedWorkspace || privacyMasked) return;
+    let prefetched = 0;
+    for (const item of items) {
+      if (item.kind !== 'image') continue;
+      if (!thumbUrlsRef.current.has(item.id) && !thumbInflightRef.current.has(item.id)) {
+        void requestThumbnail(item.id);
+      }
+      prefetched += 1;
+      if (prefetched >= 6) break;
+    }
+  }, [isAuthenticatedWorkspace, items, privacyMasked, requestThumbnail]);
 
   const pruneLocallyExpired = useCallback(
     (effectiveServerNow: number) => {
-      setItems((prev) => {
-        const kept = prev.filter((item) => item.expiresAt > effectiveServerNow);
-        if (kept.length === prev.length) return prev;
-        const keptIds = new Set(kept.map((item) => item.id));
-        for (const [id, url] of thumbUrlsRef.current.entries()) {
-          if (!keptIds.has(id)) {
-            URL.revokeObjectURL(url);
-            thumbUrlsRef.current.delete(id);
-          }
+      const uid = userIdRef.current;
+      if (!uid) return;
+      const expiredIds = new Set<string>();
+      queryClient.setQueriesData<InfiniteData<ClipListResponse, string | null>>(
+        { queryKey: clipQueryKeys.lists(uid) },
+        (old) => {
+          if (!old) return old;
+          let changed = false;
+          const pages = old.pages.map((page) => {
+            const kept = page.items.filter((item) => {
+              if (item.expiresAt <= effectiveServerNow) {
+                expiredIds.add(item.id);
+                return false;
+              }
+              return true;
+            });
+            if (kept.length !== page.items.length) changed = true;
+            return kept.length === page.items.length ? page : { ...page, items: kept };
+          });
+          return changed ? { ...old, pages } : old;
+        },
+      );
+      if (expiredIds.size === 0) return;
+      let revokedAny = false;
+      for (const id of expiredIds) {
+        queryClient.removeQueries({ queryKey: clipQueryKeys.detail(uid, id), exact: true });
+        queryClient.removeQueries({ queryKey: clipQueryKeys.image(uid, id), exact: true });
+        queryClient.removeQueries({ queryKey: clipQueryKeys.thumb(uid, id), exact: true });
+        const url = thumbUrlsRef.current.get(id);
+        if (url) {
+          URL.revokeObjectURL(url);
+          thumbUrlsRef.current.delete(id);
+          revokedAny = true;
         }
+      }
+      if (revokedAny) {
         setThumbUrls(Object.fromEntries(thumbUrlsRef.current.entries()));
-        if (selectedClipIdRef.current && !keptIds.has(selectedClipIdRef.current)) {
-          selectedClipIdRef.current = null;
-          setSelectedClipId(null);
-          setDetailClip(null);
-          revokeDetailImageUrl();
-        }
-        return kept;
-      });
+      }
+      if (selectedClipIdRef.current && expiredIds.has(selectedClipIdRef.current)) {
+        closeDetail();
+      }
     },
-    [revokeDetailImageUrl],
+    [closeDetail, queryClient],
   );
 
   const runSyncCheck = useCallback(async () => {
@@ -455,14 +765,14 @@ export function App() {
       pruneLocallyExpired(syncRes.serverTime);
 
       if (syncRes.revision > revisionRef.current) {
-        if (!(await loadClips(filterKindRef.current))) return null;
+        if (!(await refreshClips('background'))) return null;
       }
       return syncRes;
     } catch (err) {
       if (owner === authGeneration.current) handleApiFailure(err, '同步状态失败。');
       return null;
     }
-  }, [api, handleApiFailure, loadClips, pruneLocallyExpired]);
+  }, [api, handleApiFailure, pruneLocallyExpired, refreshClips]);
 
   const applyAuthenticatedSession = useCallback(
     async (sess: SessionResponse) => {
@@ -471,6 +781,7 @@ export function App() {
         if (prevMarker && prevMarker !== sess.user.id) {
           clearNonContentPreferences();
           setDeviceAlias(sess.session.deviceLabel || '本机设备');
+          queryClient.clear();
         }
         window.localStorage.setItem(ACCOUNT_MARKER, sess.user.id);
       } catch {
@@ -478,6 +789,23 @@ export function App() {
       }
 
       authGeneration.current++;
+      userIdRef.current = sess.user.id;
+      nextListActivityRef.current = 'background';
+      if (sess.initialClips && !sess.user.mustChangePassword) {
+        const initialPage: ClipListResponse = {
+          items: sess.initialClips.items,
+          nextCursor: sess.initialClips.nextCursor,
+          revision: sess.revision,
+          serverTime: sess.serverTime,
+          usage: sess.usage,
+          siteStatus: sess.siteStatus,
+        };
+        queryClient.setQueryData<InfiniteData<ClipListResponse, string | null>>(
+          clipQueryKeys.list(sess.user.id, 'all'),
+          { pages: [initialPage], pageParams: [null] },
+        );
+        seedInlineTextDetails(sess.user.id, sess.initialClips.items, sess.serverTime);
+      }
       setPrivacyMasked(document.hidden);
       setSession(sess);
       setUsage(sess.usage);
@@ -488,19 +816,16 @@ export function App() {
       setLastSyncedAt(Date.now());
       setAuthErrorMessage('');
       setAuthState('ready');
-      if (!sess.user.mustChangePassword) {
-        await loadClips('all', null, 'background');
-      }
     },
-    [loadClips],
+    [queryClient, seedInlineTextDetails],
   );
 
-  // Initial session bootstrap
+  // Initial session bootstrap (single RTT including first page of clips)
   useEffect(() => {
     let active = true;
     (async () => {
       try {
-        const sess = await api.getSession();
+        const sess = await api.getSession({ withClips: true });
         if (!active) return;
         await applyAuthenticatedSession(sess);
       } catch (err) {
@@ -603,14 +928,14 @@ export function App() {
         coordinator.setSyncMode(payload.siteStatus.syncMode);
         pruneLocallyExpired(payload.serverTime);
         if (payload.revision !== revisionRef.current) {
-          void loadClips(filterKindRef.current);
+          void refreshClips('background');
         }
       },
       onRemoteMutation: (remoteRevision) => {
         if (owner !== authGeneration.current) return;
         if (document.hidden) pendingRevision = Math.max(pendingRevision, remoteRevision);
         else if (remoteRevision > revisionRef.current) {
-          void loadClips(filterKindRef.current);
+          void refreshClips('background');
         }
       },
       onRemoteLogout: () => {
@@ -624,7 +949,7 @@ export function App() {
         });
         if (visible && owner === authGeneration.current && pendingRevision > revisionRef.current) {
           pendingRevision = 0;
-          void loadClips(filterKindRef.current);
+          void refreshClips('background');
         }
       },
     });
@@ -639,7 +964,7 @@ export function App() {
       coordinator.destroy();
       coordinatorRef.current = null;
     };
-  }, [api, authState, loadClips, pruneLocallyExpired, runSyncCheck, session, wipeAllClientState]);
+  }, [api, authState, pruneLocallyExpired, refreshClips, runSyncCheck, session, wipeAllClientState]);
 
   // Revoke all object URLs on unmount
   useEffect(() => {
@@ -673,6 +998,7 @@ export function App() {
       clearStagedImage();
       try {
         const owner = authGeneration.current;
+        const { processImageForUpload } = await loadImageProcessor();
         const bundle = await processImageForUpload(file);
         if (owner !== authGeneration.current) {
           URL.revokeObjectURL(bundle.previewUrl);
@@ -682,7 +1008,7 @@ export function App() {
         setDraftIdempotencyKey(generateIdempotencyKey());
       } catch (err) {
         const msg =
-          err instanceof ImageProcessError
+          err instanceof Error && err.name === 'ImageProcessError'
             ? err.message
             : '图片处理失败，请确认文件为静态 PNG、JPEG 或 WebP 格式。';
         setComposerFeedback({ tone: 'danger', text: msg });
@@ -792,6 +1118,22 @@ export function App() {
   const textByteCount = useMemo(() => utf8ByteLength(draftText), [draftText]);
   const suspectedSecrets = useMemo(() => detectSuspectedSecrets(draftText), [draftText]);
 
+  const createImageMutation = useMutation({
+    mutationFn: (params: Parameters<ClipBridgeApi['createImageClip']>[0]) => api.createImageClip(params),
+  });
+
+  const createTextMutation = useMutation({
+    mutationFn: (params: Parameters<ClipBridgeApi['createTextClip']>[0]) => api.createTextClip(params),
+  });
+
+  const deleteClipMutation = useMutation({
+    mutationFn: (clipId: string) => api.deleteClip(clipId),
+  });
+
+  const clearAllMutation = useMutation({
+    mutationFn: () => api.clearAllClips(),
+  });
+
   const handleSend = async () => {
     if (sending || imageProcessing) return;
     setComposerFeedback(null);
@@ -807,14 +1149,29 @@ export function App() {
     const effectiveAlias = deviceAlias.trim() || '本机设备';
 
     if (stagedImage) {
+      const sentBundle = stagedImage;
+      const prevRevision = revisionRef.current;
+      const prevItemCount = usage?.itemCount ?? 0;
       setSending(true);
       try {
-        const res = await api.createImageClip({
-          bundle: stagedImage,
+        const res = await createImageMutation.mutateAsync({
+          bundle: sentBundle,
           deviceAlias: effectiveAlias,
           ttlSeconds,
           idempotencyKey: draftIdempotencyKey,
         });
+        const uid = userIdRef.current;
+        if (uid) {
+          // Reuse locally encoded blobs so list thumbnail & detail image appear in 0ms without re-downloading!
+          queryClient.setQueryData(clipQueryKeys.image(uid, res.clip.id), sentBundle.imageBlob);
+          queryClient.setQueryData(clipQueryKeys.thumb(uid, res.clip.id), sentBundle.thumbBlob);
+          if (!thumbUrlsRef.current.has(res.clip.id)) {
+            const thumbUrl = URL.createObjectURL(sentBundle.thumbBlob);
+            thumbUrlsRef.current.set(res.clip.id, thumbUrl);
+            setThumbUrls(Object.fromEntries(thumbUrlsRef.current.entries()));
+          }
+          prependClipToCache(uid, res.clip, res);
+        }
         clearStagedImage();
         setDraftIdempotencyKey(generateIdempotencyKey());
         setRevision(res.revision);
@@ -822,7 +1179,9 @@ export function App() {
         setServerOffsetMs(res.serverTime - Date.now());
         setLastSyncedAt(Date.now());
         coordinatorRef.current?.broadcastMutation(res.revision);
-        await loadClips(filterKind);
+        if (res.revision > prevRevision + 1 || res.usage.itemCount <= prevItemCount) {
+          void refreshClips('background');
+        }
         showToast(res.idempotentReplay ? '已确认该图片此前发送成功' : '图片已加密发送');
       } catch (err) {
         const msg = handleApiFailure(err, '发送图片失败，已保留当前预览。');
@@ -855,14 +1214,30 @@ export function App() {
       return;
     }
 
+    const sentText = draftText;
+    const prevRevision = revisionRef.current;
+    const prevItemCount = usage?.itemCount ?? 0;
     setSending(true);
     try {
-      const res = await api.createTextClip({
-        text: draftText,
+      const res = await createTextMutation.mutateAsync({
+        text: sentText,
         deviceAlias: effectiveAlias,
         ttlSeconds,
         idempotencyKey: draftIdempotencyKey,
       });
+      const uid = userIdRef.current;
+      if (uid) {
+        const clipToCache: ClipSummary =
+          res.clip.kind === 'text' ? { ...res.clip, text: sentText } : res.clip;
+        if (res.clip.kind === 'text') {
+          const cachedDetail: TextClipDetail = { ...res.clip, text: sentText };
+          queryClient.setQueryData(clipQueryKeys.detail(uid, res.clip.id), {
+            clip: cachedDetail,
+            serverTime: res.serverTime,
+          });
+        }
+        prependClipToCache(uid, clipToCache, res);
+      }
       setDraftText('');
       setDraftIdempotencyKey(generateIdempotencyKey());
       setRevision(res.revision);
@@ -870,7 +1245,9 @@ export function App() {
       setServerOffsetMs(res.serverTime - Date.now());
       setLastSyncedAt(Date.now());
       coordinatorRef.current?.broadcastMutation(res.revision);
-      await loadClips(filterKind);
+      if (res.revision > prevRevision + 1 || res.usage.itemCount <= prevItemCount) {
+        void refreshClips('background');
+      }
       showToast(res.idempotentReplay ? '已确认该文本此前发送成功' : '文本已加密发送');
     } catch (err) {
       // Keep draftText and draftIdempotencyKey intact on failure so retries are idempotent!
@@ -890,8 +1267,10 @@ export function App() {
   };
 
   const handleFilterChange = (nextKind: FilterKind) => {
+    if (nextKind !== 'all' && allClipsQuery.hasNextPage) {
+      nextListActivityRef.current = 'interactive';
+    }
     setFilterKind(nextKind);
-    void loadClips(nextKind, null, 'interactive');
   };
 
   const [copied, setCopied] = useState<{ id: string } | null>(null);
@@ -902,9 +1281,12 @@ export function App() {
   }, [copied]);
 
   const copyFromList = async (clip: ClipSummary) => {
-    if (clip.kind === 'text' && !clip.textTruncated) {
-      await handleCopyText(clip.textPreview, clip.id);
-      return;
+    if (clip.kind === 'text') {
+      const inlineText = resolveInlineText(clip);
+      if (inlineText !== null) {
+        await handleCopyText(inlineText, clip.id);
+        return;
+      }
     }
     try {
       // Start the clipboard write during the click, while user activation is still valid.
@@ -912,10 +1294,27 @@ export function App() {
         showToast('请打开详情手动复制或下载。');
         return;
       }
+      const uid = userIdRef.current;
       const type = clip.kind === 'image' ? 'image/png' : 'text/plain';
       const payload = clip.kind === 'image'
-        ? api.fetchClipBlob(clip.id, 'image').then(convertBlobToPngForClipboard)
-        : api.getClipDetail(clip.id).then(({ clip: full }) => {
+        ? Promise.all([
+            uid
+              ? queryClient.fetchQuery({
+                  queryKey: clipQueryKeys.image(uid, clip.id),
+                  queryFn: () => api.fetchClipBlob(clip.id, 'image'),
+                  staleTime: Infinity,
+                })
+              : api.fetchClipBlob(clip.id, 'image'),
+            loadImageProcessor(),
+          ]).then(([blob, mod]) => mod.convertBlobToPngForClipboard(blob))
+        : (uid
+            ? queryClient.fetchQuery({
+                queryKey: clipQueryKeys.detail(uid, clip.id),
+                queryFn: () => api.getClipDetail(clip.id),
+                staleTime: Infinity,
+              })
+            : api.getClipDetail(clip.id)
+          ).then(({ clip: full }) => {
             if (full.kind !== 'text') throw new Error();
             return new Blob([full.text], { type });
           });
@@ -971,6 +1370,7 @@ export function App() {
     }
 
     try {
+      const { convertBlobToPngForClipboard } = await loadImageProcessor();
       const pngBlob = await convertBlobToPngForClipboard(detailImageBlob);
       await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlob })]);
       showToast('已复制图片到剪贴板');
@@ -1002,42 +1402,73 @@ export function App() {
 
   const handleDeleteClip = async (clipId: string) => {
     if (!window.confirm('从所有设备的剪贴板中删除这条记录？删除后无法恢复。')) return;
+    if (selectedClipIdRef.current === clipId) {
+      closeDetail();
+    }
+    setDeletingIds((prev) => {
+      const next = new Set(prev);
+      next.add(clipId);
+      return next;
+    });
     try {
-      const res = await api.deleteClip(clipId);
+      const res = await deleteClipMutation.mutateAsync(clipId);
       setRevision(res.revision);
       setUsage(res.usage);
       setServerOffsetMs(res.serverTime - Date.now());
       setLastSyncedAt(Date.now());
       coordinatorRef.current?.broadcastMutation(res.revision);
 
-      const cachedThumb = thumbUrlsRef.current.get(clipId);
-      if (cachedThumb) {
-        URL.revokeObjectURL(cachedThumb);
-        thumbUrlsRef.current.delete(clipId);
-        setThumbUrls(Object.fromEntries(thumbUrlsRef.current.entries()));
-      }
-      setItems((prev) => prev.filter((item) => item.id !== clipId));
-      if (selectedClipIdRef.current === clipId) {
-        setSelectedClipId(null);
-        setDetailClip(null);
-        revokeDetailImageUrl();
-      }
+      removeClipFromCache(clipId);
       showToast('记录已删除');
     } catch (err) {
       const msg = handleApiFailure(err, '删除记录失败。');
       showToast(msg);
+    } finally {
+      setDeletingIds((prev) => {
+        if (!prev.has(clipId)) return prev;
+        const next = new Set(prev);
+        next.delete(clipId);
+        return next;
+      });
     }
   };
 
   const handleConfirmClearAll = async () => {
     clearDialogRef.current?.close();
     try {
-      const res = await api.clearAllClips();
+      const res = await clearAllMutation.mutateAsync();
       revokeAllObjectUrls();
-      setItems([]);
-      setNextCursor(null);
-      setSelectedClipId(null);
-      setDetailClip(null);
+      const uid = userIdRef.current;
+      if (uid) {
+        queryClient.setQueriesData<InfiniteData<ClipListResponse, string | null>>(
+          { queryKey: clipQueryKeys.lists(uid) },
+          (old) => {
+            if (!old || old.pages.length === 0) return old;
+            const first = old.pages[0]!;
+            return {
+              pageParams: [null],
+              pages: [
+                {
+                  ...first,
+                  items: [],
+                  nextCursor: null,
+                  revision: res.revision,
+                  serverTime: res.serverTime,
+                  usage: res.usage,
+                },
+              ],
+            };
+          },
+        );
+        queryClient.removeQueries({
+          predicate: (query) =>
+            Array.isArray(query.queryKey) &&
+            query.queryKey[0] === 'clips' &&
+            query.queryKey[1] === uid &&
+            query.queryKey[2] !== 'list',
+        });
+      }
+      closeDetail();
       setRevision(res.revision);
       setUsage(res.usage);
       setServerOffsetMs(res.serverTime - Date.now());
@@ -1091,19 +1522,18 @@ export function App() {
   useLayoutEffect(() => {
     const dialog = detailDialog.current;
     if (selectedClipId) {
-      dialog?.showModal();
+      if (dialog && !dialog.open) {
+        dialog.showModal();
+      }
     } else {
-      lightboxDialogRef.current?.close();
-      dialog?.close();
+      if (lightboxDialogRef.current?.open) {
+        lightboxDialogRef.current.close();
+      }
+      if (dialog?.open) {
+        dialog.close();
+      }
     }
   }, [selectedClipId]);
-
-  function closeDetail() {
-    selectedClipIdRef.current = null;
-    setSelectedClipId(null);
-    setDetailClip(null);
-    revokeDetailImageUrl();
-  }
 
   // Loading / Auth Gates
   if (authState === 'loading') {
@@ -1208,7 +1638,12 @@ export function App() {
           </button>
         </div>
       </header>
-      <dialog className="app-dialog" ref={accountDialog} aria-label="账号与设备">
+      <dialog
+        className="app-dialog"
+        ref={accountDialog}
+        aria-label="账号与设备"
+        {...accountDialogDismissProps}
+      >
         <h2>{session.user.email}</h2>
         <div className="auth-form">
           <label className="device-alias-box">
@@ -1278,7 +1713,7 @@ export function App() {
             type="button"
             className="btn btn-sm"
             disabled={loadingList}
-            onClick={() => void loadClips(filterKind, null, 'interactive')}
+            onClick={() => void refreshClips('interactive')}
           >
             <Icon name="sync" />{loadingList ? '刷新中…' : '刷新'}
           </button>
@@ -1333,22 +1768,27 @@ export function App() {
                 </div>
               </div>
             ) : (
-              <textarea
-                className="composer-textarea"
-                data-testid="composer-textarea"
-                autoFocus={window.matchMedia('(pointer: fine)').matches}
-                aria-label="发送内容"
-                placeholder="粘贴文本、代码或截图，也可以拖入图片…"
-                value={draftText}
-                onChange={(e) => {
-                  setDraftText(e.target.value);
-                  setDraftIdempotencyKey(generateIdempotencyKey());
-                  if (composerFeedback) setComposerFeedback(null);
-                }}
-                onPaste={handlePasteInTextarea}
-                onKeyDown={handleTextareaKeyDown}
-                disabled={sending || imageProcessing}
-              />
+              <div
+                className="composer-field"
+                data-replicated-value={SUPPORTS_FIELD_SIZING ? undefined : draftText}
+              >
+                <textarea
+                  className="composer-textarea"
+                  data-testid="composer-textarea"
+                  autoFocus={window.matchMedia('(pointer: fine)').matches}
+                  aria-label="发送内容"
+                  placeholder="粘贴文本、代码或截图，也可以拖入图片…"
+                  value={draftText}
+                  onChange={(e) => {
+                    setDraftText(e.target.value);
+                    setDraftIdempotencyKey(generateIdempotencyKey());
+                    if (composerFeedback) setComposerFeedback(null);
+                  }}
+                  onPaste={handlePasteInTextarea}
+                  onKeyDown={handleTextareaKeyDown}
+                  disabled={sending || imageProcessing}
+                />
+              </div>
             )}
 
             {suspectedSecrets.length > 0 && !stagedImage && (
@@ -1472,7 +1912,20 @@ export function App() {
 
           <main className="workspace-grid">
             <section className="feed-column" aria-label="剪贴板记录列表" data-testid="clip-feed">
-              {items.length === 0 && loadingList && <p className="empty-feed-card" role="status">正在同步记录…</p>}
+              {items.length === 0 && loadingList && (
+                <div className="feed-skeleton-list" role="status" aria-busy="true">
+                  <span className="sr-only">正在同步记录…</span>
+                  {[0, 1, 2].map((idx) => (
+                    <div key={idx} className="clip-card clip-skeleton-card" aria-hidden="true">
+                      <span className="clip-type skeleton-box" />
+                      <div className="clip-skeleton-body">
+                        <span className="skeleton-bar" style={{ width: idx === 1 ? '62%' : '82%' }} />
+                        <span className="skeleton-bar" style={{ width: '44%', height: 11 }} />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
               {items.length === 0 && !loadingList ? (
                 <div className="empty-feed-card">
                   <Icon name="layers" />
@@ -1488,10 +1941,11 @@ export function App() {
                     : 'text';
                   const isCopied = copied?.id === clip.id;
                   const isSelected = clip.id === selectedClipId;
+                  const isDeleting = deletingIds.has(clip.id);
                   return (
                     <article
                       key={clip.id}
-                      className={`clip-card ${isSelected ? 'selected' : ''}`}
+                      className={`clip-card ${isSelected ? 'selected' : ''} ${isDeleting ? 'deleting' : ''}`}
                       data-testid={`clip-item-${clip.id}`}
                     >
                       <div className={`clip-type ${kind}`}>
@@ -1500,7 +1954,12 @@ export function App() {
                             masked={privacyMasked} cachedUrl={thumbUrls[clip.id]} onRequestThumb={requestThumbnail} />
                         ) : <Icon name={kind} />}
                       </div>
-                      <button className="clip-open" onClick={() => void openClipDetail(clip)}>
+                      <button
+                        className="clip-open"
+                        onClick={() => openClipDetail(clip)}
+                        onPointerEnter={() => prefetchClipDetail(clip)}
+                        onFocus={() => prefetchClipDetail(clip)}
+                      >
                         <span className={kind === 'code' ? 'clip-text-preview multiline' : 'clip-text-preview'}>
                           {clip.kind === 'text'
                             ? clip.textPreview + (clip.textTruncated ? '…' : '')
@@ -1538,28 +1997,59 @@ export function App() {
                 })
               )}
 
-              {nextCursor && (
+              {hasMore && (
                 <button
                   type="button"
                   className="btn"
                   disabled={loadingMore}
-                  onClick={() => void loadClips(filterKind, nextCursor, 'interactive')}
+                  onClick={() => {
+                    nextPageActivityRef.current = 'interactive';
+                    void activeListQuery.fetchNextPage();
+                  }}
                 >
                   {loadingMore ? '正在加载更多…' : '加载更多记录'}
                 </button>
               )}
             </section>
 
-            <dialog className="app-dialog detail-panel" ref={detailDialog}
-              aria-label="记录详情" data-testid="detail-panel"
-              onCancel={closeDetail}>
-              <button className="btn mobile-back-btn" onClick={closeDetail}>
-                返回列表
-              </button>
-              {loadingDetail ? (
-                <p>正在加载详情…</p>
-              ) : !detailClip ? (
-                <div className="detail-empty">{detailFeedback?.text ?? '记录不存在或已过期。'}</div>
+            <dialog
+              className="app-dialog detail-panel"
+              ref={detailDialog}
+              aria-label="记录详情"
+              data-testid="detail-panel"
+              onClose={closeDetail}
+              {...detailDialogDismissProps}
+            >
+              <div className="detail-topbar">
+                <button type="button" className="btn btn-sm mobile-back-btn" onClick={closeDetail}>
+                  返回列表
+                </button>
+                <button
+                  type="button"
+                  className="btn dialog-close-btn"
+                  aria-label="关闭弹窗"
+                  data-testid="detail-close-btn"
+                  onClick={closeDetail}
+                >
+                  <Icon name="close" />
+                </button>
+              </div>
+              {!activeClip ? (
+                detailQuery.isPending ? (
+                  <div className="detail-text-loading" role="status" aria-busy="true">
+                    <div className="detail-loading-hint">
+                      <span className="loading-spinner" aria-hidden="true" />
+                      <span>正在加载详情…</span>
+                    </div>
+                    <div className="detail-skeleton-lines" aria-hidden="true">
+                      <span className="skeleton-bar" style={{ width: '88%' }} />
+                      <span className="skeleton-bar" style={{ width: '74%' }} />
+                      <span className="skeleton-bar" style={{ width: '60%' }} />
+                    </div>
+                  </div>
+                ) : (
+                  <div className="detail-empty">{detailFeedback?.text ?? '记录不存在或已过期。'}</div>
+                )
               ) : (
                 <>
                   <div className="detail-header">
@@ -1567,39 +2057,44 @@ export function App() {
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                         <span
                           className={`badge ${
-                            detailClip.deviceAlias === normalizedOwnAlias
+                            activeClip.deviceAlias === normalizedOwnAlias
                               ? 'badge-local'
                               : 'badge-remote'
                           }`}
                         >
-                          {detailClip.deviceAlias === normalizedOwnAlias
-                            ? `本机（${detailClip.deviceAlias}）`
-                            : `来自 ${detailClip.deviceAlias}`}
+                          {activeClip.deviceAlias === normalizedOwnAlias
+                            ? `本机（${activeClip.deviceAlias}）`
+                            : `来自 ${activeClip.deviceAlias}`}
                         </span>
                         <span className="badge badge-kind">
-                          {detailClip.kind === 'text' ? '纯文本' : '静态图片'}
+                          {activeClip.kind === 'text' ? '纯文本' : '静态图片'}
                         </span>
                       </div>
                       <div className="detail-meta-row">
-                        <span>发送于 {formatTimestamp(detailClip.createdAt)}</span>
-                        <span>{formatRemainingTtl(detailClip.expiresAt, effectiveServerNow)}</span>
-                        <span>总计 {formatBytes(detailClip.payloadBytes)}</span>
-                        {detailClip.kind === 'image' && (
+                        <span>发送于 {formatTimestamp(activeClip.createdAt)}</span>
+                        <span>{formatRemainingTtl(activeClip.expiresAt, effectiveServerNow)}</span>
+                        <span>总计 {formatBytes(activeClip.payloadBytes)}</span>
+                        {activeClip.kind === 'image' && (
                           <span>
-                            {detailClip.imageWidth} × {detailClip.imageHeight} px
+                            {activeClip.imageWidth} × {activeClip.imageHeight} px
                           </span>
                         )}
                       </div>
                     </div>
 
                     <div className="detail-actions">
-                      {detailClip.kind === 'text' ? (
+                      {activeClip.kind === 'text' ? (
                         <button
                           type="button"
                           className="btn btn-primary btn-sm"
-                          onClick={() => void handleCopyText(detailClip.text)}
+                          disabled={detailClip?.kind !== 'text'}
+                          onClick={() => {
+                            if (detailClip?.kind === 'text') {
+                              void handleCopyText(detailClip.text);
+                            }
+                          }}
                         >
-                          一键复制
+                          {isTruncatedTextLoading ? '加载中…' : '一键复制'}
                         </button>
                       ) : (
                         <>
@@ -1632,7 +2127,7 @@ export function App() {
                       <button
                         type="button"
                         className="btn btn-danger btn-sm"
-                        onClick={() => void handleDeleteClip(detailClip.id)}
+                        onClick={() => void handleDeleteClip(activeClip.id)}
                       >
                         删除
                       </button>
@@ -1645,24 +2140,86 @@ export function App() {
                     </div>
                   )}
 
-                  {detailClip.kind === 'text' ? (
-                    <pre className="detail-text-body" data-testid="detail-text-body">
-                      {detailClip.text}
-                    </pre>
+                  {activeClip.kind === 'text' ? (
+                    detailClip?.kind === 'text' ? (
+                      <pre className="detail-text-body" data-testid="detail-text-body">
+                        {detailClip.text}
+                      </pre>
+                    ) : isTruncatedTextLoading ? (
+                      <div className="detail-text-loading" role="status" aria-busy="true">
+                        <pre className="detail-text-preview-partial">{activeClip.textPreview}…</pre>
+                        <div className="detail-skeleton-lines" aria-hidden="true">
+                          <span className="skeleton-bar" style={{ width: '92%' }} />
+                          <span className="skeleton-bar" style={{ width: '78%' }} />
+                          <span className="skeleton-bar" style={{ width: '64%' }} />
+                        </div>
+                        <div className="detail-loading-hint">
+                          <span className="loading-spinner" aria-hidden="true" />
+                          <span>正在加载完整内容…</span>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="detail-text-loading">
+                        <pre className="detail-text-preview-partial">{activeClip.textPreview}…</pre>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          style={{ justifySelf: 'start' }}
+                          onClick={() => {
+                            setDetailFeedback(null);
+                            void detailQuery.refetch();
+                          }}
+                        >
+                          重新加载全文
+                        </button>
+                      </div>
+                    )
                   ) : (
                     <div className="detail-image-stage">
                       {loadingDetailImage ? (
-                        <span style={{ color: 'var(--ink-muted)' }}>正在解密加载大图…</span>
+                        <div
+                          className="detail-image-skeleton"
+                          role="status"
+                          aria-busy="true"
+                          style={{ aspectRatio: `${activeClip.imageWidth} / ${activeClip.imageHeight}` }}
+                        >
+                          {thumbUrls[activeClip.id] ? (
+                            <img
+                              src={thumbUrls[activeClip.id]}
+                              alt=""
+                              aria-hidden="true"
+                              className="detail-image-thumb-blur"
+                            />
+                          ) : (
+                            <span className="skeleton-bar detail-image-skeleton-fill" aria-hidden="true" />
+                          )}
+                          <span className="detail-image-loading-pill">
+                            <span className="loading-spinner" aria-hidden="true" />
+                            正在解密加载大图…
+                          </span>
+                        </div>
                       ) : detailImageUrl ? (
                         <img
                           src={detailImageUrl}
-                          alt={`图片详情 ${detailClip.imageWidth}×${detailClip.imageHeight}`}
+                          alt={`图片详情 ${activeClip.imageWidth}×${activeClip.imageHeight}`}
                           className="detail-image-full"
                           data-testid="detail-image-full"
                           onClick={() => lightboxDialogRef.current?.showModal()}
                         />
                       ) : (
-                        <span style={{ color: 'var(--ink-muted)' }}>图片暂不可用</span>
+                        <div className="detail-loading-hint">
+                          <span>图片暂不可用</span>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => {
+                              setDetailFeedback(null);
+                              void detailImageQuery.refetch();
+                            }}
+                          >
+                            重试
+                          </button>
+                        </div>
                       )}
                     </div>
                   )}
@@ -1743,7 +2300,12 @@ export function App() {
       </dialog>
 
       {/* Native Confirm Dialog for Clear All */}
-      <dialog ref={clearDialogRef} className="app-dialog" aria-labelledby="clear-dialog-title">
+      <dialog
+        ref={clearDialogRef}
+        className="app-dialog"
+        aria-labelledby="clear-dialog-title"
+        {...clearDialogDismissProps}
+      >
         <h2 id="clear-dialog-title" style={{ margin: '0 0 8px', fontSize: 16 }}>
           确认清空全部记录？
         </h2>
@@ -1774,11 +2336,7 @@ export function App() {
         ref={lightboxDialogRef}
         className="lightbox-dialog"
         aria-label="大图预览"
-        onClick={(e) => {
-          if (e.target === lightboxDialogRef.current) {
-            lightboxDialogRef.current?.close();
-          }
-        }}
+        {...lightboxDialogDismissProps}
       >
         <div className="lightbox-toolbar">
           <span>

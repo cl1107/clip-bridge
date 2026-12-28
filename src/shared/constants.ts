@@ -39,6 +39,7 @@ export const LIMITS = {
   DEFAULT_PAGE_SIZE: 20,
   MAX_PAGE_SIZE: 50,
   TEXT_PREVIEW_MAX_CHARS: 200,
+  TEXT_INLINE_MAX_BYTES: 8 * 1024, // Include full text inline in list summaries up to 8 KiB
   CLEANUP_BATCH_SIZE: 40,
 } as const;
 

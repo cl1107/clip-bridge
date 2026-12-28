@@ -25,6 +25,7 @@ const paths = {
   shield: 'M12 2l8 3v6q0 7-8 11-8-4-8-11V5zM8 12l3 3 5-6',
   arrow: 'M4 12h16m-6-6 6 6-6 6',
   plus: 'M4 12h16M12 4v16',
+  close: 'M6 6l12 12M18 6L6 18',
   down: 'M6 9l6 6 6-6',
   next: 'M9 6l6 6-6 6',
   device: 'M3 4h18v13H3zM12 17v3m-5 0h10',

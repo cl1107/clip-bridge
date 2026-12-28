@@ -46,6 +46,11 @@ export interface SessionInfoSnapshot {
   readonly absoluteExpiresAt: number;
 }
 
+export interface SessionInitialClips {
+  readonly items: readonly ClipSummary[];
+  readonly nextCursor: string | null;
+}
+
 export interface SessionResponse {
   readonly user: {
     readonly id: string;
@@ -63,6 +68,7 @@ export interface SessionResponse {
   readonly usage: UsageSnapshot;
   readonly siteStatus: SiteStatusSnapshot;
   readonly limits: LimitsConfigSnapshot;
+  readonly initialClips?: SessionInitialClips;
 }
 
 export interface SyncResponse {
@@ -88,6 +94,7 @@ export interface TextClipSummary extends ClipSummaryBase {
   readonly textCharCount: number;
   readonly textPreview: string;
   readonly textTruncated: boolean;
+  readonly text?: string;
 }
 
 export interface ImageClipSummary extends ClipSummaryBase {

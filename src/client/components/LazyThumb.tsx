@@ -57,7 +57,7 @@ export function LazyThumb(props: LazyThumbProps) {
           decoding="async"
         />
       ) : (
-        <div className="clip-thumb-placeholder">加载缩略图…</div>
+        <div className="clip-thumb-placeholder skeleton-box" aria-label="加载缩略图" />
       )}
     </div>
   );

@@ -1,3 +1,4 @@
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ACCOUNT_MARKER } from '../syncManager';
 import { Mark, Icon } from './Symbols';
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
@@ -11,12 +12,12 @@ import {
 } from '../../shared/constants';
 import type {
   AdminOverviewResponse,
-  AdminSessionResponse,
-  AdminUserSessionItem,
   AdminUserSummary,
 } from '../../shared/types';
 import { AdminBridgeApi, ApiClientError } from '../api';
+import { useDialogLightDismiss } from '../dialogDismiss';
 import { formatBytes, formatTimestamp, formatTtlOption } from '../format';
+import { adminQueryKeys } from '../queryClient';
 
 function generateStrongTempPassword(): string {
   const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*';
@@ -30,16 +31,13 @@ function generateStrongTempPassword(): string {
 }
 
 export function AdminConsole() {
+  const queryClient = useQueryClient();
   const apiRef = useRef<AdminBridgeApi | null>(null);
   if (!apiRef.current) {
     apiRef.current = new AdminBridgeApi();
   }
   const api = apiRef.current;
 
-  const [state, setState] = useState<'loading' | 'ready' | 'denied'>('loading');
-  const [denyMessage, setDenyMessage] = useState('');
-  const [adminSession, setAdminSession] = useState<AdminSessionResponse | null>(null);
-  const [overview, setOverview] = useState<AdminOverviewResponse | null>(null);
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ readonly tone: 'info' | 'warn' | 'danger'; readonly text: string } | null>(null);
@@ -68,14 +66,13 @@ export function AdminConsole() {
   const [resetTempPw, setResetTempPw] = useState('');
 
   const [sessionsTarget, setSessionsTarget] = useState<AdminUserSummary | null>(null);
-  const [sessionsList, setSessionsList] = useState<readonly AdminUserSessionItem[]>([]);
-  const [loadingSessions, setLoadingSessions] = useState(false);
 
   const createDialog = useRef<HTMLDialogElement>(null);
   const recoveryDialog = useRef<HTMLDialogElement>(null);
   const editDialogRef = useRef<HTMLDialogElement | null>(null);
   const resetDialogRef = useRef<HTMLDialogElement | null>(null);
   const sessionsDialogRef = useRef<HTMLDialogElement | null>(null);
+  const sessionsDialogDismissProps = useDialogLightDismiss(sessionsDialogRef);
 
   useEffect(() => {
     if (!toast) return;
@@ -83,25 +80,64 @@ export function AdminConsole() {
     return () => window.clearTimeout(t);
   }, [toast]);
 
-  const loadAll = useCallback(async () => {
-    try {
-      const [sess, ov] = await Promise.all([api.getSession(), api.getOverview()]);
-      setAdminSession(sess);
-      setOverview(ov);
-      setState('ready');
-    } catch (err) {
-      setState('denied');
-      setDenyMessage(
-        err instanceof ApiClientError
-          ? err.message
-          : '无法验证超级管理员身份，请通过受 Cloudflare Access 保护的 /admin 入口访问。',
-      );
-    }
-  }, [api]);
+  const adminSessionQuery = useQuery({
+    queryKey: adminQueryKeys.session,
+    queryFn: () => api.getSession(),
+    staleTime: 60_000,
+  });
 
-  useEffect(() => {
-    void loadAll();
-  }, [loadAll]);
+  const overviewQuery = useQuery({
+    queryKey: adminQueryKeys.overview,
+    queryFn: () => api.getOverview(),
+    staleTime: 30_000,
+  });
+
+  const sessionsQuery = useQuery({
+    queryKey: adminQueryKeys.userSessions(sessionsTarget?.id ?? ''),
+    enabled: Boolean(sessionsTarget),
+    queryFn: () => api.getUserSessions(sessionsTarget!.id),
+    staleTime: 15_000,
+  });
+
+  const adminSession = adminSessionQuery.data ?? null;
+  const overview = overviewQuery.data ?? null;
+  const sessionsList = sessionsQuery.data?.sessions ?? [];
+  const loadingSessions = sessionsQuery.isPending;
+
+  const refreshOverview = useCallback(async () => {
+    await queryClient.invalidateQueries({ queryKey: adminQueryKeys.overview });
+  }, [queryClient]);
+
+  const loadAll = useCallback(async () => {
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: adminQueryKeys.session }),
+      queryClient.invalidateQueries({ queryKey: adminQueryKeys.overview }),
+    ]);
+  }, [queryClient]);
+
+  const patchUserInOverview = useCallback(
+    (updatedUser: AdminUserSummary) => {
+      queryClient.setQueryData<AdminOverviewResponse>(adminQueryKeys.overview, (old) => {
+        if (!old) return old;
+        const users = old.users.map((u) => (u.id === updatedUser.id ? updatedUser : u));
+        const activeUsers = users.filter((u) => u.status === 'active').length;
+        const disabledUsers = users.length - activeUsers;
+        const totalActiveSessions = users.reduce((sum, u) => sum + u.activeSessionCount, 0);
+        return {
+          ...old,
+          users,
+          site: {
+            ...old.site,
+            totalUsers: users.length,
+            activeUsers,
+            disabledUsers,
+            totalActiveSessions,
+          },
+        };
+      });
+    },
+    [queryClient],
+  );
 
   const handleAdminRecoverySubmit = async (event: FormEvent) => {
     event.preventDefault();
@@ -154,6 +190,20 @@ export function AdminConsole() {
         defaultTtlSeconds: newDefaultTtl,
         maxTtlSeconds: newMaxTtl,
       });
+      queryClient.setQueryData<AdminOverviewResponse>(adminQueryKeys.overview, (old) => {
+        if (!old) return old;
+        const users = [...old.users, created.user];
+        return {
+          ...old,
+          users,
+          site: {
+            ...old.site,
+            totalUsers: users.length,
+            activeUsers: users.filter((u) => u.status === 'active').length,
+            disabledUsers: users.filter((u) => u.status === 'disabled').length,
+          },
+        };
+      });
       setFeedback({
         tone: 'info',
         text: `已创建账号 ${created.user.email}（首次登录必须修改临时密码）。请通过安全渠道交付临时密码，后台不再明文保存。`,
@@ -161,7 +211,7 @@ export function AdminConsole() {
       createDialog.current?.close();
       setNewEmail('');
       setNewTempPw('');
-      await loadAll();
+      void refreshOverview();
     } catch (err) {
       setFeedback({
         tone: 'danger',
@@ -179,8 +229,9 @@ export function AdminConsole() {
     setFeedback(null);
     try {
       const nextStatus = user.status === 'active' ? 'disabled' : 'active';
-      await api.updateUser(user.id, { status: nextStatus });
-      await loadAll();
+      const updated = await api.updateUser(user.id, { status: nextStatus });
+      patchUserInOverview(updated.user);
+      void queryClient.invalidateQueries({ queryKey: adminQueryKeys.userSessions(user.id) });
       setToast(nextStatus === 'disabled' ? `已禁用 ${user.email} 并撤销其全部登录会话` : `已重新启用 ${user.email}`);
     } catch (err) {
       setFeedback({
@@ -207,15 +258,15 @@ export function AdminConsole() {
     if (!editingUser || busy) return;
     setBusy(true);
     try {
-      await api.updateUser(editingUser.id, {
+      const updated = await api.updateUser(editingUser.id, {
         maxItems: editMaxItems,
         maxBytes: Math.round(editMaxMiB * 1024 * 1024),
         defaultTtlSeconds: editDefaultTtl <= editMaxTtl ? editDefaultTtl : editMaxTtl,
         maxTtlSeconds: editMaxTtl,
       });
+      patchUserInOverview(updated.user);
       editDialogRef.current?.close();
       setEditingUser(null);
-      await loadAll();
       setToast('已更新用户配额与保留期限');
     } catch (err) {
       setFeedback({
@@ -247,9 +298,13 @@ export function AdminConsole() {
         tone: 'info',
         text: `已重置 ${resetTarget.email} 的临时密码（已撤销 ${res.revokedSessionCount} 个活跃会话，原有历史记录已保留，首次登录须改密）。`,
       });
+      const resetId = resetTarget.id;
       setResetTarget(null);
       setResetTempPw('');
-      await loadAll();
+      await Promise.all([
+        refreshOverview(),
+        queryClient.invalidateQueries({ queryKey: adminQueryKeys.userSessions(resetId) }),
+      ]);
     } catch (err) {
       setFeedback({
         tone: 'danger',
@@ -260,23 +315,18 @@ export function AdminConsole() {
     }
   };
 
-  const openSessionsModal = async (user: AdminUserSummary) => {
+  const prefetchUserSessions = (userId: string) => {
+    void queryClient.prefetchQuery({
+      queryKey: adminQueryKeys.userSessions(userId),
+      queryFn: () => api.getUserSessions(userId),
+      staleTime: 15_000,
+    });
+  };
+
+  const openSessionsModal = (user: AdminUserSummary) => {
     setFeedback(null);
     setSessionsTarget(user);
-    setSessionsList([]);
-    setLoadingSessions(true);
     sessionsDialogRef.current?.showModal();
-    try {
-      const res = await api.getUserSessions(user.id);
-      setSessionsList(res.sessions);
-    } catch (err) {
-      setFeedback({
-        tone: 'danger',
-        text: err instanceof ApiClientError ? err.message : '获取会话列表失败。',
-      });
-    } finally {
-      setLoadingSessions(false);
-    }
   };
 
   const handleRevokeOneSession = async (sessionId: string) => {
@@ -284,9 +334,10 @@ export function AdminConsole() {
     setBusy(true);
     try {
       await api.revokeUserSession(sessionsTarget.id, sessionId);
-      const res = await api.getUserSessions(sessionsTarget.id);
-      setSessionsList(res.sessions);
-      await loadAll();
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: adminQueryKeys.userSessions(sessionsTarget.id) }),
+        refreshOverview(),
+      ]);
       setToast('已强制该设备下线');
     } catch (err) {
       setToast(err instanceof ApiClientError ? err.message : '强退失败');
@@ -300,11 +351,10 @@ export function AdminConsole() {
     setBusy(true);
     try {
       const res = await api.revokeAllUserSessions(userId);
-      if (sessionsTarget && sessionsTarget.id === userId) {
-        const updated = await api.getUserSessions(userId);
-        setSessionsList(updated.sessions);
-      }
-      await loadAll();
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: adminQueryKeys.userSessions(userId) }),
+        refreshOverview(),
+      ]);
       setToast(`已强制下线 ${res.revokedCount} 个活跃会话`);
     } catch (err) {
       setToast(err instanceof ApiClientError ? err.message : '强退失败');
@@ -313,7 +363,7 @@ export function AdminConsole() {
     }
   };
 
-  if (state === 'loading') {
+  if (adminSessionQuery.isPending || overviewQuery.isPending) {
     return (
       <main className="gate-screen">
         <section className="gate-card">
@@ -323,7 +373,12 @@ export function AdminConsole() {
     );
   }
 
-  if (state === 'denied' || !adminSession || !overview) {
+  const authError = adminSessionQuery.error ?? overviewQuery.error;
+  if (authError || !adminSession || !overview) {
+    const denyMessage =
+      authError instanceof ApiClientError
+        ? authError.message
+        : '无法验证超级管理员身份，请通过受 Cloudflare Access 保护的 /admin 入口访问。';
     return (
       <main className="gate-screen">
         <section className="gate-card" role="alert">
@@ -644,7 +699,13 @@ export function AdminConsole() {
                       <button type="button" className="btn btn-sm" onClick={() => openEditQuota(user)}>
                         配额与留存
                       </button>
-                      <button type="button" className="btn btn-sm" onClick={() => void openSessionsModal(user)}>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onPointerEnter={() => prefetchUserSessions(user.id)}
+                        onFocus={() => prefetchUserSessions(user.id)}
+                        onClick={() => openSessionsModal(user)}
+                      >
                         设备会话
                       </button>
                       {user.role !== 'super_admin' && (
@@ -798,7 +859,13 @@ export function AdminConsole() {
       </dialog>
 
       {/* User Device Sessions Dialog */}
-      <dialog ref={sessionsDialogRef} className="app-dialog sessions-dialog" aria-labelledby="sessions-title">
+      <dialog
+        ref={sessionsDialogRef}
+        className="app-dialog sessions-dialog"
+        aria-labelledby="sessions-title"
+        onClose={() => setSessionsTarget(null)}
+        {...sessionsDialogDismissProps}
+      >
         {dialogError}
         <div className="panel-header-row" style={{ marginBottom: 12 }}>
           <h2 id="sessions-title" style={{ margin: 0, fontSize: 16 }}>
@@ -814,11 +881,32 @@ export function AdminConsole() {
               强制全部下线
             </button>
           )}
+          <button
+            type="button"
+            className="btn dialog-close-btn"
+            aria-label="关闭设备会话弹窗"
+            onClick={() => sessionsDialogRef.current?.close()}
+          >
+            <Icon name="close" />
+          </button>
         </div>
 
         {toast && <div className="banner banner-info" role="status">{toast}</div>}
         {loadingSessions ? (
-          <p style={{ color: 'var(--ink-muted)' }}>正在加载设备会话…</p>
+          <div className="detail-skeleton-lines" role="status" aria-busy="true" style={{ paddingBlock: 12 }}>
+            <span className="sr-only">正在加载设备会话…</span>
+            <span className="skeleton-bar" style={{ width: '76%' }} />
+            <span className="skeleton-bar" style={{ width: '92%' }} />
+            <span className="skeleton-bar" style={{ width: '64%' }} />
+          </div>
+        ) : sessionsQuery.isError ? (
+          <div className="banner banner-danger" role="alert">
+            <span>
+              {sessionsQuery.error instanceof ApiClientError
+                ? sessionsQuery.error.message
+                : '获取会话列表失败。'}
+            </span>
+          </div>
         ) : sessionsList.length === 0 ? (
           <p style={{ color: 'var(--ink-muted)' }}>暂无会话记录。</p>
         ) : (
