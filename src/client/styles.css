@@ -266,9 +266,9 @@ dialog.detail-panel, dialog.sessions-dialog { width: min(820px,96vw); }
   .admin-table tr + tr { border-top: 1px solid var(--line); }
   .admin-table tr > td, .admin-table tr > td:first-child { border: none; padding: 0; max-width: none; }
   .admin-table td:nth-child(2) { justify-self: end; }
-  .admin-table td:nth-child(5), .admin-table td:last-child { grid-column: 1/-1; }
-  .admin-table td:nth-child(5) { display: flex; gap: 10px; font-size: 13px; flex-wrap: wrap; }
-  .admin-table td:nth-child(5) div:first-child:before { content: "最近登录 "; }
+  .admin-table td:nth-child(4), .admin-table td:last-child { grid-column: 1/-1; }
+  .admin-table td:nth-child(4) { display: flex; gap: 10px; font-size: 13px; flex-wrap: wrap; }
+  .admin-table td:nth-child(4) div:first-child:before { content: "最近登录 "; }
   .admin-row-actions { border-top: 1px solid var(--line); padding-top: 6px; }
 }
 @media (max-width: 760px) {
@@ -566,7 +566,7 @@ a { text-decoration-color: var(--accent); }
 .toast-pill { color: var(--group); background: var(--ink); }
 .brand-subtitle, .panel-desc, .login-footnote, small, .stat-sub, .table-sub, .detail-meta-row,
 .sync, .quota-meter, .composer-notice-row, .shortcut-hint, .clip-meta, .security-note, .empty-feed-card,
-.admin-table th, .account-pill, .admin-table td:nth-child(5) { color: var(--ink-muted); }
+.admin-table th, .account-pill, .admin-table td:nth-child(4) { color: var(--ink-muted); }
 .topbar { background: var(--paper); border-radius: 0; top: 0; padding-inline: 2px; }
 .app-shell { padding-top: 0; }
 .account-btn, .sync .btn, .status-cluster .btn, .composer-left-tools .btn,

@@ -145,17 +145,7 @@ describe('Multi-user sessions, sliding renewal, revocation, login rate limits, a
     expect(data2.user.mustChangePassword).toBe(false);
     expect((await harness.sessionRequest('/api/v1/session', { cookie: cookie1 })).status).toBe(401);
 
-    // 3. Per-user TTL limit (maxTtlSeconds=3600) & quota (maxItems=2) enforced!
-    const badTtl = await harness.sessionRequest('/api/v1/clips/text', {
-      method: 'POST',
-      cookie: cookie2,
-      csrfToken: data2.csrfToken,
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text: 'too long ttl', deviceAlias: 'Dev-1', ttlSeconds: 86400, idempotencyKey: 'idem-ttl-bad' }),
-    });
-    expect(badTtl.status).toBe(400);
-    expect(((await badTtl.json()) as { error: { code: string } }).error.code).toBe('TTL_EXCEEDS_USER_LIMIT');
-
+    // 3. Per-user quota (maxItems=2) enforced; clips are kept permanently without TTL rejection.
     // Create 2 valid clips for Alice (text + image)
     expect(
       (

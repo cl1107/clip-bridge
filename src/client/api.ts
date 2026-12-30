@@ -285,7 +285,7 @@ export class ClipBridgeApi {
   async createTextClip(params: {
     readonly text: string;
     readonly deviceAlias: string;
-    readonly ttlSeconds: AllowedTtlSeconds;
+    readonly ttlSeconds?: AllowedTtlSeconds;
     readonly idempotencyKey: string;
   }): Promise<CreateClipResponse> {
     const response = await this.request(
@@ -307,14 +307,16 @@ export class ClipBridgeApi {
   async createImageClip(params: {
     readonly bundle: ProcessedImageBundle;
     readonly deviceAlias: string;
-    readonly ttlSeconds: AllowedTtlSeconds;
+    readonly ttlSeconds?: AllowedTtlSeconds;
     readonly idempotencyKey: string;
   }): Promise<CreateClipResponse> {
     const form = new FormData();
     form.append('image', params.bundle.imageBlob, 'image');
     form.append('thumbnail', params.bundle.thumbBlob, 'thumb');
     form.append('deviceAlias', params.deviceAlias);
-    form.append('ttlSeconds', String(params.ttlSeconds));
+    if (params.ttlSeconds !== undefined) {
+      form.append('ttlSeconds', String(params.ttlSeconds));
+    }
     form.append('idempotencyKey', params.idempotencyKey);
 
     const response = await this.request(
@@ -436,8 +438,8 @@ export class AdminBridgeApi {
     readonly temporaryPassword: string;
     readonly maxItems: number;
     readonly maxBytes: number;
-    readonly defaultTtlSeconds: AllowedTtlSeconds;
-    readonly maxTtlSeconds: AllowedTtlSeconds;
+    readonly defaultTtlSeconds?: AllowedTtlSeconds;
+    readonly maxTtlSeconds?: AllowedTtlSeconds;
   }): Promise<{ readonly user: AdminUserSummary }> {
     const response = await fetchWithRetry(
       '/admin/api/users',

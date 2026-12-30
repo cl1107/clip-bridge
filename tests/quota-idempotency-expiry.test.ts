@@ -80,7 +80,7 @@ describe('Idempotency, quotas, rate limits, expiry, cron cleanup & client secret
     );
   });
 
-  it('enforces atomic per-user quotas under concurrency and reclaims expired items first', async () => {
+  it('enforces atomic per-user quotas under concurrency and preserves history until explicitly deleted', async () => {
     harness = await createTestHarness({
       USER_MAX_ITEMS: '2',
       RATE_LIMIT_PER_MINUTE: '20',
@@ -97,7 +97,6 @@ describe('Idempotency, quotas, rate limits, expiry, cron cleanup & client secret
           body: JSON.stringify({
             text: `clip-${i}`,
             deviceAlias: 'Dev',
-            ttlSeconds: 600,
             idempotencyKey: `idem-race-${i}`,
           }),
         }),
@@ -113,25 +112,36 @@ describe('Idempotency, quotas, rate limits, expiry, cron cleanup & client secret
     expect(clipCountRow?.cnt).toBe(2);
     expect(blobCountRow?.cnt).toBe(2);
 
-    harness.nowMs += 601_000;
-    const afterExpiryCreate = await harness.sessionRequest('/api/v1/clips/text', {
+    // Advancing past the legacy 24h TTL window does NOT auto-expire clips; quota remains full until deleted.
+    harness.nowMs += 2 * 86_400_000;
+    const listRes = await harness.sessionRequest('/api/v1/clips', { cookie: user.cookie });
+    const listBody = (await listRes.json()) as { items: Array<{ id: string }> };
+    expect(listBody.items).toHaveLength(2);
+
+    const delRes = await harness.sessionRequest(`/api/v1/clips/${listBody.items[0]!.id}`, {
+      method: 'DELETE',
+      cookie: user.cookie,
+      csrfToken: user.csrfToken,
+    });
+    expect(delRes.status).toBe(200);
+
+    const afterDeleteCreate = await harness.sessionRequest('/api/v1/clips/text', {
       method: 'POST',
       cookie: user.cookie,
       csrfToken: user.csrfToken,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        text: 'reclaimed-and-created',
+        text: 'created-after-manual-delete',
         deviceAlias: 'Dev',
-        ttlSeconds: 3600,
-        idempotencyKey: 'idem-after-reclaim',
+        idempotencyKey: 'idem-after-delete',
       }),
     });
-    expect(afterExpiryCreate.status).toBe(201);
-    const body = (await afterExpiryCreate.json()) as { usage: { itemCount: number } };
-    expect(body.usage.itemCount).toBe(1);
+    expect(afterDeleteCreate.status).toBe(201);
+    const body = (await afterDeleteCreate.json()) as { usage: { itemCount: number } };
+    expect(body.usage.itemCount).toBe(2);
   });
 
-  it('refuses reads immediately upon expiry even before cron runs, and hourly cron cleans up cleanly', async () => {
+  it('retains clip history permanently across time and hourly cron housekeeping', async () => {
     harness = await createTestHarness();
     const user = await harness.createUserAndLogin({ email: 'exp@example.com' });
 
@@ -139,7 +149,6 @@ describe('Idempotency, quotas, rate limits, expiry, cron cleanup & client secret
     form.append('image', new Blob([createTestPng(80, 60)], { type: 'image/png' }), 'a.png');
     form.append('thumbnail', new Blob([createTestPng(30, 22)], { type: 'image/png' }), 't.png');
     form.append('deviceAlias', 'Mac');
-    form.append('ttlSeconds', '600');
     form.append('idempotencyKey', 'idem-exp-img');
 
     const createRes = await harness.sessionRequest('/api/v1/clips/image', {
@@ -151,24 +160,25 @@ describe('Idempotency, quotas, rate limits, expiry, cron cleanup & client secret
     expect(createRes.status).toBe(201);
     const clipId = ((await createRes.json()) as { clip: { id: string } }).clip.id;
 
-    harness.nowMs += 601_000;
+    // Advance well past legacy TTL window (still within session validity)
+    harness.nowMs += 2 * 86_400_000;
 
     const listRes = await harness.sessionRequest('/api/v1/clips', { cookie: user.cookie });
-    expect(((await listRes.json()) as { items: unknown[] }).items).toHaveLength(0);
-    expect((await harness.sessionRequest(`/api/v1/clips/${clipId}`, { cookie: user.cookie })).status).toBe(404);
-    expect((await harness.sessionRequest(`/api/v1/clips/${clipId}/thumb`, { cookie: user.cookie })).status).toBe(404);
-    expect((await harness.sessionRequest(`/api/v1/clips/${clipId}/image`, { cookie: user.cookie })).status).toBe(404);
+    expect(((await listRes.json()) as { items: unknown[] }).items).toHaveLength(1);
+    expect((await harness.sessionRequest(`/api/v1/clips/${clipId}`, { cookie: user.cookie })).status).toBe(200);
+    expect((await harness.sessionRequest(`/api/v1/clips/${clipId}/thumb`, { cookie: user.cookie })).status).toBe(200);
+    expect((await harness.sessionRequest(`/api/v1/clips/${clipId}/image`, { cookie: user.cookie })).status).toBe(200);
 
     const cleanup = await harness.app.scheduled(harness.env);
-    expect(cleanup.deletedCount).toBe(1);
+    expect(cleanup.deletedCount).toBe(0);
 
     const blobsLeft = await harness.db.prepare('SELECT COUNT(*) AS cnt FROM clip_blobs').first<{ cnt: number }>();
-    expect(blobsLeft?.cnt).toBe(0);
+    expect(blobsLeft?.cnt).toBe(2);
 
     const syncAfter = await harness.sessionRequest('/api/v1/sync', { cookie: user.cookie });
     const syncData = (await syncAfter.json()) as { usage: { itemCount: number; totalBytes: number } };
-    expect(syncData.usage.itemCount).toBe(0);
-    expect(syncData.usage.totalBytes).toBe(0);
+    expect(syncData.usage.itemCount).toBe(1);
+    expect(syncData.usage.totalBytes).toBeGreaterThan(0);
   });
 
   it('degrades sync at 350 MB DB warning and blocks writes at 400 MB while keeping reads and deletes available', async () => {

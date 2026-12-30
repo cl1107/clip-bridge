@@ -3,12 +3,8 @@ import { ACCOUNT_MARKER } from '../syncManager';
 import { Mark, Icon } from './Symbols';
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import {
-  ALLOWED_TTL_SECONDS,
-  DEFAULT_TTL_SECONDS,
   LIMITS,
-  MAX_TTL_SECONDS,
   SESSION_POLICY,
-  type AllowedTtlSeconds,
 } from '../../shared/constants';
 import type {
   AdminOverviewResponse,
@@ -16,7 +12,7 @@ import type {
 } from '../../shared/types';
 import { AdminBridgeApi, ApiClientError } from '../api';
 import { useDialogLightDismiss } from '../dialogDismiss';
-import { formatBytes, formatTimestamp, formatTtlOption } from '../format';
+import { formatBytes, formatTimestamp } from '../format';
 import { adminQueryKeys } from '../queryClient';
 
 function generateStrongTempPassword(): string {
@@ -52,15 +48,11 @@ export function AdminConsole() {
   const [newTempPw, setNewTempPw] = useState('');
   const [newMaxItems, setNewMaxItems] = useState<number>(LIMITS.USER_MAX_ITEMS);
   const [newMaxMiB, setNewMaxMiB] = useState<number>(50);
-  const [newDefaultTtl, setNewDefaultTtl] = useState<AllowedTtlSeconds>(DEFAULT_TTL_SECONDS);
-  const [newMaxTtl, setNewMaxTtl] = useState<AllowedTtlSeconds>(MAX_TTL_SECONDS);
 
   // Selected user modals
   const [editingUser, setEditingUser] = useState<AdminUserSummary | null>(null);
   const [editMaxItems, setEditMaxItems] = useState<number>(100);
   const [editMaxMiB, setEditMaxMiB] = useState<number>(50);
-  const [editDefaultTtl, setEditDefaultTtl] = useState<AllowedTtlSeconds>(DEFAULT_TTL_SECONDS);
-  const [editMaxTtl, setEditMaxTtl] = useState<AllowedTtlSeconds>(MAX_TTL_SECONDS);
 
   const [resetTarget, setResetTarget] = useState<AdminUserSummary | null>(null);
   const [resetTempPw, setResetTempPw] = useState('');
@@ -187,8 +179,6 @@ export function AdminConsole() {
         temporaryPassword: newTempPw,
         maxItems: newMaxItems,
         maxBytes: Math.round(newMaxMiB * 1024 * 1024),
-        defaultTtlSeconds: newDefaultTtl,
-        maxTtlSeconds: newMaxTtl,
       });
       queryClient.setQueryData<AdminOverviewResponse>(adminQueryKeys.overview, (old) => {
         if (!old) return old;
@@ -248,8 +238,6 @@ export function AdminConsole() {
     setEditingUser(user);
     setEditMaxItems(user.maxItems);
     setEditMaxMiB(Math.max(1, Math.round(user.maxBytes / (1024 * 1024))));
-    setEditDefaultTtl(user.defaultTtlSeconds);
-    setEditMaxTtl(user.maxTtlSeconds);
     editDialogRef.current?.showModal();
   };
 
@@ -261,13 +249,11 @@ export function AdminConsole() {
       const updated = await api.updateUser(editingUser.id, {
         maxItems: editMaxItems,
         maxBytes: Math.round(editMaxMiB * 1024 * 1024),
-        defaultTtlSeconds: editDefaultTtl <= editMaxTtl ? editDefaultTtl : editMaxTtl,
-        maxTtlSeconds: editMaxTtl,
       });
       patchUserInOverview(updated.user);
       editDialogRef.current?.close();
       setEditingUser(null);
-      setToast('已更新用户配额与保留期限');
+      setToast('已更新用户配额');
     } catch (err) {
       setFeedback({
         tone: 'danger',
@@ -590,40 +576,6 @@ export function AdminConsole() {
                 />
               </label>
             </div>
-            <div className="form-row-2">
-              <label className="form-field">
-                <span className="form-label">默认保留期限</span>
-                <select
-                  className="form-input"
-                  value={newDefaultTtl}
-                  onChange={(e) => setNewDefaultTtl(Number(e.target.value) as AllowedTtlSeconds)}
-                >
-                  {ALLOWED_TTL_SECONDS.filter((t) => t <= newMaxTtl).map((sec) => (
-                    <option key={sec} value={sec}>
-                      {formatTtlOption(sec)}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="form-field">
-                <span className="form-label">最长保留期限</span>
-                <select
-                  className="form-input"
-                  value={newMaxTtl}
-                  onChange={(e) => {
-                    const nextMax = Number(e.target.value) as AllowedTtlSeconds;
-                    setNewMaxTtl(nextMax);
-                    if (newDefaultTtl > nextMax) setNewDefaultTtl(nextMax);
-                  }}
-                >
-                  {ALLOWED_TTL_SECONDS.map((sec) => (
-                    <option key={sec} value={sec}>
-                      {formatTtlOption(sec)}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </div>
             <button
               type="submit"
               className="btn btn-primary"
@@ -655,7 +607,6 @@ export function AdminConsole() {
                 <th>账号与角色</th>
                 <th>状态</th>
                 <th>已用配额</th>
-                <th>保留期限</th>
                 <th>最近登录 / 在线设备</th>
                 <th>操作</th>
               </tr>
@@ -687,17 +638,13 @@ export function AdminConsole() {
                     </div>
                   </td>
                   <td>
-                    <div>默认 {formatTtlOption(user.defaultTtlSeconds)}</div>
-                    <div className="table-sub">最长 {formatTtlOption(user.maxTtlSeconds)}</div>
-                  </td>
-                  <td>
                     <div>{user.lastLoginAt ? formatTimestamp(user.lastLoginAt) : '从未登录'}</div>
                     <div className="table-sub">在线设备：{user.activeSessionCount} 台</div>
                   </td>
                   <td>
                     <div className="admin-row-actions">
                       <button type="button" className="btn btn-sm" onClick={() => openEditQuota(user)}>
-                        配额与留存
+                        调整配额
                       </button>
                       <button
                         type="button"
@@ -765,38 +712,6 @@ export function AdminConsole() {
               value={editMaxMiB}
               onChange={(e) => setEditMaxMiB(Number(e.target.value))}
             />
-          </label>
-          <label className="form-field">
-            <span className="form-label">最长保留期限</span>
-            <select
-              className="form-input"
-              value={editMaxTtl}
-              onChange={(e) => {
-                const nextMax = Number(e.target.value) as AllowedTtlSeconds;
-                setEditMaxTtl(nextMax);
-                if (editDefaultTtl > nextMax) setEditDefaultTtl(nextMax);
-              }}
-            >
-              {ALLOWED_TTL_SECONDS.map((sec) => (
-                <option key={sec} value={sec}>
-                  {formatTtlOption(sec)}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="form-field">
-            <span className="form-label">默认保留期限</span>
-            <select
-              className="form-input"
-              value={editDefaultTtl}
-              onChange={(e) => setEditDefaultTtl(Number(e.target.value) as AllowedTtlSeconds)}
-            >
-              {ALLOWED_TTL_SECONDS.filter((sec) => sec <= editMaxTtl).map((sec) => (
-                <option key={sec} value={sec}>
-                  {formatTtlOption(sec)}
-                </option>
-              ))}
-            </select>
           </label>
           <div className="dialog-actions">
             <button type="button" className="btn" onClick={() => editDialogRef.current?.close()}>

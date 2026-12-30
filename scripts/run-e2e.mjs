@@ -627,7 +627,7 @@ async function main() {
     assert(await resumePage.getByRole('radio', { name: '文本' }).isChecked(), 'Filter retained');
     await visible(false);
     await resumePage.clock.fastForward(2 * 86400000);
-    assert(await resumePage.locator('.clip-card').count() === 0, 'Expired records pruned locally');
+    assert(await resumePage.locator('.clip-card').count() > 0, 'Clip history is retained without expiring');
     await resumePage.clock.fastForward(6 * 86400000);
     await visible(true);
     await resumePage.waitForSelector('[data-testid=login-submit]');

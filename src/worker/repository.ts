@@ -1166,7 +1166,8 @@ export async function listUserSessionsForAdmin(params: {
   });
 }
 
-// Clip cleanup + housekeeping (also purges expired sessions and login rate limits on hourly cron)
+// Housekeeping cleanup (purges expired tombstones, rate limits, and expired/revoked sessions on hourly cron;
+// clipboard history is preserved permanently until explicitly deleted by the user).
 export async function reclaimExpiredClips(params: {
   readonly db: D1Database;
   readonly nowMs: number;
@@ -1174,102 +1175,29 @@ export async function reclaimExpiredClips(params: {
   readonly batchSize?: number;
   readonly cleanHousekeeping?: boolean;
 }): Promise<{ readonly deletedCount: number; readonly cleanedTombstones: number }> {
-  const limit = params.batchSize ?? LIMITS.CLEANUP_BATCH_SIZE;
-  const expiredQuery = params.userId
-    ? params.db
-        .prepare(
-          'SELECT id, user_id FROM clips WHERE user_id = ?1 AND expires_at <= ?2 ORDER BY expires_at ASC LIMIT ?3',
-        )
-        .bind(params.userId, params.nowMs, limit)
-    : params.db
-        .prepare('SELECT id, user_id FROM clips WHERE expires_at <= ?1 ORDER BY expires_at ASC LIMIT ?2')
-        .bind(params.nowMs, limit);
-
-  const expiredResult = await expiredQuery.all<{ id: string; user_id: string }>();
-  const rows = expiredResult.results;
-
-  const statements: D1PreparedStatement[] = [];
-  const affectedUsers = new Set<string>();
-
-  if (rows.length > 0) {
-    const placeholders = rows.map((_, i) => `?${i + 1}`).join(', ');
-    const ids = rows.map((r) => r.id);
-    for (const row of rows) {
-      affectedUsers.add(row.user_id);
-    }
-
-    statements.push(
-      params.db.prepare(`DELETE FROM clip_blobs WHERE clip_id IN (${placeholders})`).bind(...ids),
-    );
-    statements.push(
-      params.db.prepare(`DELETE FROM clips WHERE id IN (${placeholders})`).bind(...ids),
-    );
-
-    for (const affectedUserId of affectedUsers) {
-      statements.push(
-        params.db
-          .prepare(
-            `UPDATE users
-             SET item_count = (SELECT COUNT(*) FROM clips WHERE user_id = ?1),
-                 total_bytes = COALESCE((SELECT SUM(payload_bytes) FROM clips WHERE user_id = ?1), 0),
-                 revision = revision + 1,
-                 updated_at = ?2
-             WHERE id = ?1`,
-          )
-          .bind(affectedUserId, params.nowMs),
-      );
-    }
-
-    statements.push(
-      params.db
-        .prepare(
-          `UPDATE site_stats
-           SET total_items = (SELECT COUNT(*) FROM clips),
-               total_payload_bytes = COALESCE((SELECT SUM(payload_bytes) FROM clips), 0),
-               updated_at = ?1
-           WHERE id = 1`,
-        )
-        .bind(params.nowMs),
-    );
-  }
-
-  let tombstoneIndex = -1;
-  if (params.cleanHousekeeping) {
-    tombstoneIndex = statements.length;
-    const revokedCutoff = params.nowMs - 7 * 24 * 60 * 60 * 1000;
-    statements.push(
-      params.db
-        .prepare('DELETE FROM idempotency_tombstones WHERE expires_at <= ?1')
-        .bind(params.nowMs),
-    );
-    statements.push(
-      params.db.prepare('DELETE FROM rate_limits WHERE expires_at <= ?1').bind(params.nowMs),
-    );
-    statements.push(
-      params.db.prepare('DELETE FROM login_rate_limits WHERE expires_at <= ?1').bind(params.nowMs),
-    );
-    statements.push(
-      params.db
-        .prepare(
-          `DELETE FROM user_sessions
-           WHERE idle_expires_at <= ?1
-              OR absolute_expires_at <= ?1
-              OR (revoked_at IS NOT NULL AND revoked_at <= ?2)`,
-        )
-        .bind(params.nowMs, revokedCutoff),
-    );
-  }
-
-  if (statements.length === 0) {
+  if (!params.cleanHousekeeping) {
     return { deletedCount: 0, cleanedTombstones: 0 };
   }
 
-  const results = await params.db.batch(statements);
-  const deletedCount = rows.length > 0 ? (results[1]?.meta.changes ?? 0) : 0;
-  const cleanedTombstones =
-    tombstoneIndex >= 0 ? (results[tombstoneIndex]?.meta.changes ?? 0) : 0;
+  const revokedCutoff = params.nowMs - 7 * 24 * 60 * 60 * 1000;
+  const results = await params.db.batch([
+    params.db
+      .prepare('DELETE FROM idempotency_tombstones WHERE expires_at <= ?1')
+      .bind(params.nowMs),
+    params.db.prepare('DELETE FROM rate_limits WHERE expires_at <= ?1').bind(params.nowMs),
+    params.db.prepare('DELETE FROM login_rate_limits WHERE expires_at <= ?1').bind(params.nowMs),
+    params.db
+      .prepare(
+        `DELETE FROM user_sessions
+         WHERE idle_expires_at <= ?1
+            OR absolute_expires_at <= ?1
+            OR (revoked_at IS NOT NULL AND revoked_at <= ?2)`,
+      )
+      .bind(params.nowMs, revokedCutoff),
+  ]);
 
-  return { deletedCount, cleanedTombstones };
+  const cleanedTombstones = results[0]?.meta.changes ?? 0;
+  return { deletedCount: 0, cleanedTombstones };
 }
 
 async function rowToClipSummary(
@@ -1355,8 +1283,8 @@ export async function listUserClips(params: {
   readonly keyRing: KeyRing;
 }): Promise<{ readonly items: readonly ClipSummary[]; readonly nextCursor: string | null }> {
   const fetchLimit = params.limit + 1;
-  const conditions: string[] = ['c.user_id = ?1', 'c.expires_at > ?2'];
-  const binds: unknown[] = [params.userId, params.nowMs];
+  const conditions: string[] = ['c.user_id = ?1'];
+  const binds: unknown[] = [params.userId];
 
   if (params.kind !== 'all') {
     binds.push(params.kind);
@@ -1424,9 +1352,9 @@ export async function getUserClipDetail(params: {
        FROM clips c
        LEFT JOIN clip_blobs b
          ON b.clip_id = c.id AND b.user_id = c.user_id AND b.blob_kind = 'text'
-       WHERE c.id = ?1 AND c.user_id = ?2 AND c.expires_at > ?3`,
+       WHERE c.id = ?1 AND c.user_id = ?2`,
     )
-    .bind(params.clipId, params.userId, params.nowMs)
+    .bind(params.clipId, params.userId)
     .first<ClipDbRow>();
 
   if (!row) {
@@ -1468,10 +1396,10 @@ export async function getUserClipBinaryBlob(params: {
       `SELECT b.key_version, b.nonce, b.ciphertext, c.mime_type, c.thumb_mime_type, c.expires_at
        FROM clips c
        INNER JOIN clip_blobs b
-         ON b.clip_id = c.id AND b.user_id = c.user_id AND b.blob_kind = ?4
-       WHERE c.id = ?1 AND c.user_id = ?2 AND c.kind = 'image' AND c.expires_at > ?3`,
+         ON b.clip_id = c.id AND b.user_id = c.user_id AND b.blob_kind = ?3
+       WHERE c.id = ?1 AND c.user_id = ?2 AND c.kind = 'image'`,
     )
-    .bind(params.clipId, params.userId, params.nowMs, params.blobKind)
+    .bind(params.clipId, params.userId, params.blobKind)
     .first<BlobDbRow>();
 
   if (!row) {
@@ -1522,9 +1450,6 @@ async function findExistingByIdempotency(params: {
 
   if (!row) {
     return null;
-  }
-  if (row.expires_at <= params.nowMs) {
-    return { clip: await rowToClipSummary(row, params.keyRing), expired: true };
   }
   return { clip: await rowToClipSummary(row, params.keyRing), expired: false };
 }
@@ -1596,16 +1521,6 @@ export async function createClipAtomic(params: {
   const { db, config, keyRing, nowMs, input } = params;
   let currentUser = params.user;
 
-  // Enforce per-user retention ceiling
-  const userMaxTtl = normalizeUserTtl(currentUser.max_ttl_seconds, MAX_TTL_SECONDS);
-  if (input.ttlSeconds > userMaxTtl) {
-    throw new AppError(
-      400,
-      'TTL_EXCEEDS_USER_LIMIT',
-      '所选留存时长超过当前账号允许的最大保留期限。',
-    );
-  }
-
   // 1. Check idempotency replay before touching quota or rate limits
   const existing = await findExistingByIdempotency({
     db,
@@ -1615,9 +1530,6 @@ export async function createClipAtomic(params: {
     keyRing,
   });
   if (existing) {
-    if (existing.expired) {
-      throw new AppError(409, 'IDEMPOTENCY_EXPIRED', '该幂等请求对应的记录已过期。');
-    }
     return {
       clip: existing.clip,
       idempotentReplay: true,
@@ -1645,28 +1557,9 @@ export async function createClipAtomic(params: {
       ? input.textBytes.byteLength
       : input.imageBytes.byteLength + input.thumbBytes.byteLength;
 
-  // 3. Reclaim expired records before checking tight user/site quotas
-  let siteStats = await getSiteStats(db, config);
-  let dbBytes = await getDbSizeBytes(db, params.getDbSizeOverride);
-
-  const userNearLimit =
-    currentUser.item_count + 1 > currentUser.max_items ||
-    currentUser.total_bytes + payloadBytes > currentUser.max_bytes;
-  const siteNearLimit =
-    siteStats.total_payload_bytes + payloadBytes > config.siteMaxPayloadBytes ||
-    dbBytes >= config.siteDbWarnBytes;
-
-  if (userNearLimit) {
-    await reclaimExpiredClips({ db, nowMs, userId: currentUser.id, batchSize: 100 });
-    currentUser = await getUserById(db, currentUser.id);
-    siteStats = await getSiteStats(db, config);
-  }
-  if (siteNearLimit) {
-    await reclaimExpiredClips({ db, nowMs, batchSize: 100, cleanHousekeeping: true });
-    currentUser = await getUserById(db, currentUser.id);
-    siteStats = await getSiteStats(db, config);
-    dbBytes = await getDbSizeBytes(db, params.getDbSizeOverride);
-  }
+  // 3. Check site storage limits (clipboard history is never auto-expired)
+  const siteStats = await getSiteStats(db, config);
+  const dbBytes = await getDbSizeBytes(db, params.getDbSizeOverride);
 
   const siteStatus = computeSiteStatus({ siteStats, dbBytes, config });
   if (!siteStatus.writesAllowed) {

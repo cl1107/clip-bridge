@@ -947,8 +947,7 @@ export function createApp(deps: AppDeps = {}) {
         }
 
         const deviceAlias = sanitizeDeviceAlias(payload['deviceAlias']);
-        const userDefaultTtl = normalizeUserTtl(user.default_ttl_seconds, DEFAULT_TTL_SECONDS);
-        const ttlSeconds = parseTtlSeconds(payload['ttlSeconds'], userDefaultTtl);
+        const ttlSeconds = DEFAULT_TTL_SECONDS;
         const idempotencyKey = parseIdempotencyKey(payload['idempotencyKey']);
 
         const created = await createClipAtomic({
@@ -1048,8 +1047,7 @@ export function createApp(deps: AppDeps = {}) {
         }
 
         const deviceAlias = sanitizeDeviceAlias(formData.get('deviceAlias'));
-        const userDefaultTtl = normalizeUserTtl(user.default_ttl_seconds, DEFAULT_TTL_SECONDS);
-        const ttlSeconds = parseTtlSeconds(formData.get('ttlSeconds'), userDefaultTtl);
+        const ttlSeconds = DEFAULT_TTL_SECONDS;
         const idempotencyKey = parseIdempotencyKey(formData.get('idempotencyKey'));
 
         const created = await createClipAtomic({

@@ -23,11 +23,8 @@ import {
   type KeyboardEvent,
 } from 'react';
 import {
-  ALLOWED_TTL_SECONDS,
-  DEFAULT_TTL_SECONDS,
   LIMITS,
   SESSION_POLICY,
-  type AllowedTtlSeconds,
 } from '../shared/constants';
 import type {
   ClipDetail,
@@ -47,9 +44,7 @@ import { ForcedPasswordChangeView } from './components/PasswordForms';
 import { useDialogLightDismiss } from './dialogDismiss';
 import {
   formatBytes,
-  formatRemainingTtl,
   formatTimestamp,
-  formatTtlOption,
   utf8ByteLength,
 } from './format';
 import type { ProcessedImageBundle } from './imageProcessor';
@@ -146,7 +141,6 @@ export function App() {
   // Composer state
   const [draftText, setDraftText] = useState<string>('');
   const [draftIdempotencyKey, setDraftIdempotencyKey] = useState<string>(generateIdempotencyKey);
-  const [ttlSeconds, setTtlSeconds] = useState<AllowedTtlSeconds>(DEFAULT_TTL_SECONDS);
   const [stagedImage, setStagedImage] = useState<ProcessedImageBundle | null>(null);
   const [imageProcessing, setImageProcessing] = useState<boolean>(false);
   const [sending, setSending] = useState<boolean>(false);
@@ -178,7 +172,6 @@ export function App() {
   // Privacy veil & UI modals
   const [privacyMasked, setPrivacyMasked] = useState<boolean>(false);
   const [toast, setToast] = useState<string | null>(null);
-  const [nowTickMs, setNowTickMs] = useState<number>(() => Date.now());
 
   // Self-service password change modal state
   const [pwCurrent, setPwCurrent] = useState('');
@@ -704,53 +697,6 @@ export function App() {
     }
   }, [isAuthenticatedWorkspace, items, privacyMasked, requestThumbnail]);
 
-  const pruneLocallyExpired = useCallback(
-    (effectiveServerNow: number) => {
-      const uid = userIdRef.current;
-      if (!uid) return;
-      const expiredIds = new Set<string>();
-      queryClient.setQueriesData<InfiniteData<ClipListResponse, string | null>>(
-        { queryKey: clipQueryKeys.lists(uid) },
-        (old) => {
-          if (!old) return old;
-          let changed = false;
-          const pages = old.pages.map((page) => {
-            const kept = page.items.filter((item) => {
-              if (item.expiresAt <= effectiveServerNow) {
-                expiredIds.add(item.id);
-                return false;
-              }
-              return true;
-            });
-            if (kept.length !== page.items.length) changed = true;
-            return kept.length === page.items.length ? page : { ...page, items: kept };
-          });
-          return changed ? { ...old, pages } : old;
-        },
-      );
-      if (expiredIds.size === 0) return;
-      let revokedAny = false;
-      for (const id of expiredIds) {
-        queryClient.removeQueries({ queryKey: clipQueryKeys.detail(uid, id), exact: true });
-        queryClient.removeQueries({ queryKey: clipQueryKeys.image(uid, id), exact: true });
-        queryClient.removeQueries({ queryKey: clipQueryKeys.thumb(uid, id), exact: true });
-        const url = thumbUrlsRef.current.get(id);
-        if (url) {
-          URL.revokeObjectURL(url);
-          thumbUrlsRef.current.delete(id);
-          revokedAny = true;
-        }
-      }
-      if (revokedAny) {
-        setThumbUrls(Object.fromEntries(thumbUrlsRef.current.entries()));
-      }
-      if (selectedClipIdRef.current && expiredIds.has(selectedClipIdRef.current)) {
-        closeDetail();
-      }
-    },
-    [closeDetail, queryClient],
-  );
-
   const runSyncCheck = useCallback(async () => {
     const owner = authGeneration.current;
     const started = Date.now();
@@ -763,7 +709,6 @@ export function App() {
       setUsage(syncRes.usage);
       setSiteStatus(syncRes.siteStatus);
       coordinatorRef.current?.setSyncMode(syncRes.siteStatus.syncMode);
-      pruneLocallyExpired(syncRes.serverTime);
 
       if (syncRes.revision > revisionRef.current) {
         if (!(await refreshClips('background'))) return null;
@@ -773,7 +718,7 @@ export function App() {
       if (owner === authGeneration.current) handleApiFailure(err, '同步状态失败。');
       return null;
     }
-  }, [api, handleApiFailure, pruneLocallyExpired, refreshClips]);
+  }, [api, handleApiFailure, refreshClips]);
 
   const applyAuthenticatedSession = useCallback(
     async (sess: SessionResponse) => {
@@ -812,7 +757,6 @@ export function App() {
       setUsage(sess.usage);
       setSiteStatus(sess.siteStatus);
       setRevision(sess.revision);
-      setTtlSeconds(sess.user.defaultTtlSeconds);
       setServerOffsetMs(sess.serverTime - Date.now());
       setLastSyncedAt(Date.now());
       setAuthErrorMessage('');
@@ -865,8 +809,6 @@ export function App() {
       const now = Date.now();
       const serverNow = now + offsetRef.current;
       if (serverNow >= current.absoluteExpiresAt) return expire();
-      setNowTickMs(now);
-      pruneLocallyExpired(serverNow);
       if (serverNow < idleDeadline) {
         setPrivacyMasked(document.hidden);
         return;
@@ -927,7 +869,6 @@ export function App() {
         setUsage(payload.usage);
         setSiteStatus(payload.siteStatus);
         coordinator.setSyncMode(payload.siteStatus.syncMode);
-        pruneLocallyExpired(payload.serverTime);
         if (payload.revision !== revisionRef.current) {
           void refreshClips('background');
         }
@@ -965,7 +906,7 @@ export function App() {
       coordinator.destroy();
       coordinatorRef.current = null;
     };
-  }, [api, authState, pruneLocallyExpired, refreshClips, runSyncCheck, session, wipeAllClientState]);
+  }, [api, authState, refreshClips, runSyncCheck, session, wipeAllClientState]);
 
   // Revoke all object URLs on unmount
   useEffect(() => {
@@ -1158,7 +1099,6 @@ export function App() {
         const res = await createImageMutation.mutateAsync({
           bundle: sentBundle,
           deviceAlias: effectiveAlias,
-          ttlSeconds,
           idempotencyKey: draftIdempotencyKey,
         });
         const uid = userIdRef.current;
@@ -1223,7 +1163,6 @@ export function App() {
       const res = await createTextMutation.mutateAsync({
         text: sentText,
         deviceAlias: effectiveAlias,
-        ttlSeconds,
         idempotencyKey: draftIdempotencyKey,
       });
       const uid = userIdRef.current;
@@ -1609,7 +1548,6 @@ export function App() {
     );
   }
 
-  const effectiveServerNow = nowTickMs + serverOffsetMs;
   const usageBytesRatio = usage && usage.maxBytes > 0 ? usage.totalBytes / usage.maxBytes : 0;
   const usageCountRatio = usage && usage.maxItems > 0 ? usage.itemCount / usage.maxItems : 0;
   const usageMaxRatio = Math.min(1, Math.max(usageBytesRatio, usageCountRatio));
@@ -1832,25 +1770,6 @@ export function App() {
                 className="hidden-file-input"
                 onChange={handleFileInputChange}
               />
-              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5 }}>
-                <Icon name="time" />
-                <select
-                  className="ttl-select"
-                  aria-label="内容留存时长"
-                  value={ttlSeconds}
-                  onChange={(e) => setTtlSeconds(Number(e.target.value) as AllowedTtlSeconds)}
-                >
-                  {(session.limits.allowedTtls.length > 0
-                    ? session.limits.allowedTtls
-                    : ALLOWED_TTL_SECONDS
-                  ).map((sec) => (
-                    <option key={sec} value={sec}>
-                      {formatTtlOption(sec)}
-                      后过期
-                    </option>
-                  ))}
-                </select>
-              </label>
             </div>
 
             <div className="composer-right-tools">
@@ -1969,9 +1888,6 @@ export function App() {
                           <span>{isLocal ? '本机' : clip.deviceAlias}</span>
                           <span>{formatTimestamp(clip.createdAt)}</span>
                           <span className="size">{formatBytes(clip.payloadBytes)}</span>
-                          <span className={clip.expiresAt - effectiveServerNow < 600000 ? 'urgent' : ''}>
-                            <Icon name="time" />{formatRemainingTtl(clip.expiresAt, effectiveServerNow)}
-                          </span>
                         </span>
                       </button>
                       <div className="clip-actions">
@@ -2078,7 +1994,6 @@ export function App() {
                       </div>
                       <div className="detail-meta-row">
                         <span>发送于 {formatTimestamp(activeClip.createdAt)}</span>
-                        <span>{formatRemainingTtl(activeClip.expiresAt, effectiveServerNow)}</span>
                         <span>总计 {formatBytes(activeClip.payloadBytes)}</span>
                         {activeClip.kind === 'image' && (
                           <span>
