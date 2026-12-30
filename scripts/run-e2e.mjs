@@ -483,8 +483,18 @@ async function main() {
     await pageA1.waitForSelector('dialog.detail-panel[open] .detail-text-body');
     assert(await pageA1.evaluate(() => document.documentElement.scrollWidth <= 320 &&
       document.querySelector('.detail-text-body').scrollWidth <= 320), 'Long code fits a narrow screen');
-    pageA1.once('dialog', (dialog) => dialog.dismiss());
+    let nativeDialogCount = 0;
+    const trackNativeDialog = (dialog) => {
+      nativeDialogCount++;
+      void dialog.dismiss();
+    };
+    pageA1.on('dialog', trackNativeDialog);
     await pageA1.getByRole('button', { name: '删除', exact: true }).click();
+    const detailPopconfirm = pageA1.locator('[data-testid="popconfirm"]:popover-open');
+    await detailPopconfirm.waitFor({ state: 'visible' });
+    await detailPopconfirm.getByRole('button', { name: '取消' }).click();
+    await detailPopconfirm.waitFor({ state: 'hidden' });
+    assert(await pageA1.locator('dialog.detail-panel[open]').count() === 1, 'Cancel popconfirm keeps detail dialog open');
     await pageA1.keyboard.press('Escape');
     assert(await longRow.isVisible(), 'Cancel deletion keeps the clip');
     const deletes = [];
@@ -492,13 +502,19 @@ async function main() {
       if (req.method() === 'DELETE') deletes.push(new URL(req.url()).pathname);
     });
     const deleteLong = longRow.getByRole('button', { name: '删除文本' });
-    pageA1.once('dialog', dialog => dialog.dismiss());
     await deleteLong.click();
+    const rowPopconfirm = pageA1.locator('[data-testid="popconfirm"]:popover-open');
+    await rowPopconfirm.waitFor({ state: 'visible' });
+    await rowPopconfirm.getByRole('button', { name: '取消' }).click();
+    await rowPopconfirm.waitFor({ state: 'hidden' });
     assert(deletes.length === 0 && await longRow.isVisible(), 'Cancel quick delete leaves the row intact');
     const target = (await longRow.getAttribute('data-testid')).slice('clip-item-'.length);
-    pageA1.once('dialog', dialog => dialog.accept());
     await deleteLong.click();
+    await rowPopconfirm.waitFor({ state: 'visible' });
+    await rowPopconfirm.getByRole('button', { name: '确认删除' }).click();
     await longRow.waitFor({ state: 'detached' });
+    assert(nativeDialogCount === 0, 'Delete confirmation uses Popconfirm instead of native confirm()');
+    pageA1.off('dialog', trackNativeDialog);
     assert(deletes.length === 1 && deletes[0] === '/api/v1/clips/' + target, 'Deleted only the selected clip');
     assert(await pageA1.locator('dialog[open]').count() === 0, 'Quick delete does not open details');
     await pageA1.reload({ waitUntil: 'networkidle' });

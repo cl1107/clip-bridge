@@ -277,7 +277,7 @@ dialog.detail-panel, dialog.sessions-dialog { width: min(820px,96vw); }
   .brand-mark { width: 32px; }
   .brand-group, .account-controls { gap: 6px; }
   .topbar .brand-title { font-size: 18px; }
-  .topbar .brand-subtitle, .shortcut-hint, .clip-meta .size, .clip-actions span { display: none; }
+  .topbar .brand-subtitle, .shortcut-hint, .clip-meta .size, .clip-actions > .btn span { display: none; }
   .account-btn span { max-width: 31vw; }
   .account-controls:has(a) .account-btn span { display: none; }
   .admin .account-pill { font-size: 12px; max-width: 32vw; }
@@ -302,8 +302,8 @@ dialog.detail-panel, dialog.sessions-dialog { width: min(820px,96vw); }
   .multiline { font-size: 13px; }
   .clip-meta { gap: 2px 8px; font-size: 12px; }
   .clip-actions { gap: 4px; }
-  .clip-actions .btn { width: 44px; min-height: 44px; padding: 0; }
-  .clip-actions svg { width: 19px; height: 19px; }
+  .clip-actions > .btn { width: 44px; min-height: 44px; padding: 0; }
+  .clip-actions > .btn svg { width: 19px; height: 19px; }
   .gate-card { padding: 28px 22px; gap: 20px; }
   .form-input { font-size: 16px; }
   .admin-stats-grid { padding-block: 16px; gap: 20px 0; }
@@ -688,7 +688,120 @@ dialog[aria-label="账号与设备"] .auth-form { gap: 8px; }
   .login-footnote { text-wrap: balance; }
 }
 
+/* Popconfirm overlay */
+.popconfirm {
+  width: min(272px, calc(100vw - 24px));
+  padding: 14px 15px 12px;
+  border-radius: 16px;
+  border: 1px solid var(--line);
+  background: var(--group);
+  color: var(--ink);
+  box-shadow: var(--lens-shadow);
+  text-align: left;
+  overflow: visible;
+}
+.popconfirm:popover-open {
+  display: grid;
+  gap: 12px;
+}
+@supports (position-area: block-end) {
+  .popconfirm {
+    inset: auto;
+    margin: 0;
+    margin-block: 8px;
+    position-area: block-start span-inline-start;
+    position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+  }
+}
+@supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  @media (prefers-reduced-transparency: no-preference) and (prefers-contrast: no-preference) {
+    .popconfirm {
+      background: var(--veil);
+      -webkit-backdrop-filter: blur(22px) saturate(150%);
+      backdrop-filter: blur(22px) saturate(150%);
+    }
+  }
+}
+.popconfirm-body {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+.popconfirm-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  color: var(--danger-ink);
+  background: color-mix(in srgb, var(--danger-ink) 12%, transparent);
+}
+.popconfirm-icon svg {
+  width: 15px;
+  height: 15px;
+}
+.popconfirm-text {
+  min-width: 0;
+  display: grid;
+  gap: 3px;
+}
+.popconfirm-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--ink);
+}
+.popconfirm-desc {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--ink-muted);
+}
+.popconfirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 8px;
+}
+.popconfirm-actions .btn {
+  min-height: 32px;
+  padding: 5px 12px;
+  font-size: 13px;
+  border-radius: 16px;
+}
+.popconfirm-confirm {
+  background: #d92d20;
+  color: #fff;
+  font-weight: 600;
+}
+@media (prefers-color-scheme: dark) {
+  .popconfirm-confirm {
+    background: #e5484d;
+  }
+}
+@media (hover: hover) {
+  .popconfirm-confirm:hover:not(:disabled) {
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, #fff 35%, transparent);
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .popconfirm:popover-open {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+    transition: opacity .14s ease-out, transform .16s cubic-bezier(.2,.8,.22,1);
+  }
+  @starting-style {
+    .popconfirm:popover-open {
+      opacity: 0;
+      transform: translateY(4px) scale(.96);
+    }
+  }
+}
+
 /* Mask the top layer too, without dismissing dialogs or changing layout/focus. */
 .app-shell.masked > :not(.privacy-veil),
 .app-shell.masked dialog,
-.app-shell.masked dialog::backdrop { opacity: 0 !important; }
+.app-shell.masked dialog::backdrop,
+.app-shell.masked [popover] { opacity: 0 !important; }

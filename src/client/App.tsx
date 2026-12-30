@@ -7,6 +7,7 @@ import {
 } from '@tanstack/react-query';
 import { flushSync } from 'react-dom';
 import { ClipFilter } from './components/ClipFilter';
+import { Popconfirm } from './components/Popconfirm';
 import { Mark, Icon } from './components/Symbols';
 import {
   useCallback,
@@ -1401,7 +1402,6 @@ export function App() {
   };
 
   const handleDeleteClip = async (clipId: string) => {
-    if (!window.confirm('从所有设备的剪贴板中删除这条记录？删除后无法恢复。')) return;
     if (selectedClipIdRef.current === clipId) {
       closeDetail();
     }
@@ -1983,14 +1983,20 @@ export function App() {
                         >
                           <Icon name={isCopied ? 'check' : 'copy'} /><span>{isCopied ? '已复制' : '复制'}</span>
                         </button>
-                        <button
-                          type="button"
-                          className="btn btn-danger quick-delete"
-                          aria-label={clip.kind === 'text' ? '删除文本' : '删除图片'}
-                          onClick={() => void handleDeleteClip(clip.id)}
-                        >
-                          <Icon name="trash" /><span>删除</span>
-                        </button>
+                        <Popconfirm
+                          title="确认删除这条记录？"
+                          description="将从所有设备同步移除，删除后无法恢复。"
+                          triggerClassName="btn btn-danger quick-delete"
+                          triggerAriaLabel={clip.kind === 'text' ? '删除文本' : '删除图片'}
+                          triggerDisabled={isDeleting}
+                          triggerChildren={
+                            <>
+                              <Icon name="trash" />
+                              <span>删除</span>
+                            </>
+                          }
+                          onConfirm={() => handleDeleteClip(clip.id)}
+                        />
                       </div>
                     </article>
                   );
@@ -2124,13 +2130,14 @@ export function App() {
                           </button>
                         </>
                       )}
-                      <button
-                        type="button"
-                        className="btn btn-danger btn-sm"
-                        onClick={() => void handleDeleteClip(activeClip.id)}
-                      >
-                        删除
-                      </button>
+                      <Popconfirm
+                        title="确认删除这条记录？"
+                        description="将从所有设备同步移除，删除后无法恢复。"
+                        triggerClassName="btn btn-danger btn-sm"
+                        triggerDisabled={deletingIds.has(activeClip.id)}
+                        triggerChildren="删除"
+                        onConfirm={() => handleDeleteClip(activeClip.id)}
+                      />
                     </div>
                   </div>
 
