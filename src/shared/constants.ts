@@ -41,6 +41,13 @@ export const LIMITS = {
   TEXT_PREVIEW_MAX_CHARS: 200,
   TEXT_INLINE_MAX_BYTES: 8 * 1024, // Include full text inline in list summaries up to 8 KiB
   CLEANUP_BATCH_SIZE: 40,
+  // 1 MiB matches the already-shipped image encryption budget on Workers Free (10 ms CPU).
+  // A 50 MiB file is therefore 50 requests, not one invocation.
+  FILE_MAX_BYTES: 50 * 1024 * 1024,
+  FILE_CHUNK_BYTES: 1024 * 1024,
+  FILE_NAME_MAX_CHARS: 180,
+  FILE_UPLOAD_SESSION_MS: 2 * 60 * 60 * 1000,
+  FILE_MAX_PENDING_UPLOADS: 3,
 } as const;
 
 export const POLLING = {
@@ -67,4 +74,25 @@ export function isAllowedTtl(value: number): value is AllowedTtlSeconds {
 
 export function isSupportedImageMime(value: string): value is SupportedImageMime {
   return (SUPPORTED_IMAGE_MIMES as readonly string[]).includes(value);
+}
+
+export function fileChunkCount(
+  totalBytes: number,
+  chunkSize: number = LIMITS.FILE_CHUNK_BYTES,
+): number {
+  if (!Number.isInteger(totalBytes) || totalBytes < 1) return 0;
+  if (!Number.isInteger(chunkSize) || chunkSize < 1) return 0;
+  return Math.ceil(totalBytes / chunkSize);
+}
+
+export function fileChunkPlainBytes(
+  totalBytes: number,
+  chunkIndex: number,
+  chunkSize: number = LIMITS.FILE_CHUNK_BYTES,
+): number {
+  const count = fileChunkCount(totalBytes, chunkSize);
+  if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= count) return 0;
+  if (chunkIndex < count - 1) return chunkSize;
+  const remainder = totalBytes % chunkSize;
+  return remainder === 0 ? chunkSize : remainder;
 }

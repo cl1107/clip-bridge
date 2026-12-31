@@ -20,7 +20,10 @@
   "cloudflare": {
     "bindings": {
       "DB": {
-        "description": "Cloudflare D1 database storing per-user metadata, encrypted text/image blobs, quotas, and idempotency tombstones."
+        "description": "Cloudflare D1 database storing per-user metadata, encrypted text/image blobs, file chunk metadata, quotas, and idempotency tombstones. File ciphertext is stored in the FILES R2 bucket."
+      },
+      "FILES": {
+        "description": "Cloudflare R2 bucket storing AES-GCM-256 encrypted file chunks (≤ 50 MiB per file, 1 MiB chunks)."
       },
       "APP_ORIGIN": {
         "description": "Full HTTPS origin of your Cloudflare Access-protected custom domain (e.g. https://clip.example.com). Requests from other origins are rejected."

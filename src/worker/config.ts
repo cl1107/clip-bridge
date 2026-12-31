@@ -181,6 +181,7 @@ export function buildLimitsSnapshot(
     readonly maxBytes: number;
     readonly defaultTtl: AllowedTtlSeconds;
     readonly maxTtl: AllowedTtlSeconds;
+    readonly filesEnabled?: boolean;
   },
 ): LimitsConfigSnapshot {
   const maxTtl = userLimits?.maxTtl ?? MAX_TTL_SECONDS;
@@ -195,6 +196,9 @@ export function buildLimitsSnapshot(
     imageMaxLongEdge: LIMITS.IMAGE_MAX_LONG_EDGE,
     imageProcessedMaxBytes: LIMITS.IMAGE_PROCESSED_MAX_BYTES,
     thumbMaxBytes: LIMITS.THUMB_MAX_BYTES,
+    fileMaxBytes: LIMITS.FILE_MAX_BYTES,
+    fileChunkBytes: LIMITS.FILE_CHUNK_BYTES,
+    filesEnabled: userLimits?.filesEnabled ?? false,
     userMaxItems: userLimits?.maxItems ?? config.userMaxItems,
     userMaxBytes: userLimits?.maxBytes ?? config.userMaxBytes,
     rateLimitPerMinute: config.rateLimitPerMinute,

@@ -14,6 +14,7 @@ describe('Public repo hygiene, Deploy to Cloudflare config, and migration idempo
       preview_urls: boolean;
       assets: { run_worker_first: string[] };
       d1_databases: Array<{ binding: string; database_name: string; database_id?: string; migrations_dir?: string }>;
+      r2_buckets: Array<{ binding: string; bucket_name: string }>;
       triggers: { crons: string[] };
       observability: { enabled: boolean };
       keep_vars: boolean;
@@ -28,6 +29,8 @@ describe('Public repo hygiene, Deploy to Cloudflare config, and migration idempo
     expect(config.d1_databases[0]!.binding).toBe('DB');
     expect(config.d1_databases[0]!.database_id).toBeUndefined();
     expect(config.d1_databases[0]!.migrations_dir).toBe('migrations');
+    expect(config.r2_buckets).toHaveLength(1);
+    expect(config.r2_buckets[0]!.binding).toBe('FILES');
     expect(config.triggers.crons).toEqual(['0 * * * *']);
     expect(config.keep_vars).toBe(true);
     expect(config.vars).toBeUndefined();
@@ -43,6 +46,7 @@ describe('Public repo hygiene, Deploy to Cloudflare config, and migration idempo
     expect(pkg.scripts['deploy']).toContain('wrangler d1 migrations apply DB --remote');
     expect(pkg.scripts['deploy']).toContain('wrangler deploy');
     expect(pkg.cloudflare?.bindings?.['DB']).toBeDefined();
+    expect(pkg.cloudflare?.bindings?.['FILES']).toBeDefined();
     expect(pkg.cloudflare?.bindings?.['ACCESS_AUD']).toBeDefined();
     expect(pkg.cloudflare?.bindings?.['SUPER_ADMIN_EMAIL']).toBeDefined();
     expect(pkg.cloudflare?.bindings?.['CLIP_ENC_KEYS']).toBeDefined();

@@ -6,7 +6,7 @@ import {
   type InfiniteData,
 } from '@tanstack/react-query';
 import { flushSync } from 'react-dom';
-import { ClipFilter } from './components/ClipFilter';
+import { ClipFilter, type FilterKind } from './components/ClipFilter';
 import { Popconfirm } from './components/Popconfirm';
 import { Mark, Icon } from './components/Symbols';
 import {
@@ -52,7 +52,6 @@ import { clipQueryKeys } from './queryClient';
 import { detectSuspectedSecrets } from './secretGuard';
 import { ACCOUNT_MARKER, TabSyncCoordinator } from './syncManager';
 
-type FilterKind = 'all' | 'text' | 'image';
 
 const EMPTY_ITEMS: readonly ClipSummary[] = [];
 const DEVICE_ALIAS_STORAGE_KEY = 'clip-bridge:device-alias';
@@ -86,6 +85,13 @@ function flattenPages(pages: readonly ClipListResponse[] | undefined): readonly 
     }
   }
   return merged;
+}
+
+function isAbortError(err: unknown): boolean {
+  return (
+    (err instanceof DOMException && err.name === 'AbortError') ||
+    (err instanceof Error && err.name === 'AbortError')
+  );
 }
 
 function readStoredDeviceAlias(): string {
@@ -142,6 +148,9 @@ export function App() {
   const [draftText, setDraftText] = useState<string>('');
   const [draftIdempotencyKey, setDraftIdempotencyKey] = useState<string>(generateIdempotencyKey);
   const [stagedImage, setStagedImage] = useState<ProcessedImageBundle | null>(null);
+  const [stagedFile, setStagedFile] = useState<File | null>(null);
+  const [uploadProgress, setUploadProgress] = useState<string | null>(null);
+  const [downloadingMap, setDownloadingMap] = useState<Readonly<Record<string, string>>>({});
   const [imageProcessing, setImageProcessing] = useState<boolean>(false);
   const [sending, setSending] = useState<boolean>(false);
   const [composerFeedback, setComposerFeedback] = useState<{
@@ -168,6 +177,10 @@ export function App() {
   const thumbUrlsRef = useRef<Map<string, string>>(new Map());
   const thumbInflightRef = useRef<Set<string>>(new Set());
   const stagedImageRef = useRef<ProcessedImageBundle | null>(null);
+  const uploadAbortRef = useRef<AbortController | null>(null);
+  const activeUploadIdRef = useRef<string | null>(null);
+  const downloadAbortsRef = useRef<Map<string, AbortController>>(new Map());
+  const downloadObjectUrlsRef = useRef<Map<string, number>>(new Map());
 
   // Privacy veil & UI modals
   const [privacyMasked, setPrivacyMasked] = useState<boolean>(false);
@@ -181,6 +194,7 @@ export function App() {
   const [pwError, setPwError] = useState('');
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const genericFileInputRef = useRef<HTMLInputElement | null>(null);
   const detailDialog = useRef<HTMLDialogElement>(null);
   const accountDialog = useRef<HTMLDialogElement>(null);
   const clearDialogRef = useRef<HTMLDialogElement | null>(null);
@@ -229,6 +243,12 @@ export function App() {
     thumbInflightRef.current.clear();
     setThumbUrls({});
 
+    for (const [url, timerId] of downloadObjectUrlsRef.current.entries()) {
+      window.clearTimeout(timerId);
+      URL.revokeObjectURL(url);
+    }
+    downloadObjectUrlsRef.current.clear();
+
     if (stagedImageRef.current) {
       URL.revokeObjectURL(stagedImageRef.current.previewUrl);
       stagedImageRef.current = null;
@@ -246,6 +266,13 @@ export function App() {
   const wipeAllClientState = useCallback(
     (reason: string, isLogout = false) => {
       authGeneration.current++;
+      uploadAbortRef.current?.abort();
+      uploadAbortRef.current = null;
+      activeUploadIdRef.current = null;
+      for (const controller of downloadAbortsRef.current.values()) {
+        controller.abort();
+      }
+      downloadAbortsRef.current.clear();
       revokeAllObjectUrls();
       queryClient.clear();
       api.clearAuth();
@@ -257,6 +284,12 @@ export function App() {
       setDetailImageUrl(null);
       setDraftText('');
       setDraftIdempotencyKey(generateIdempotencyKey());
+      setStagedFile(null);
+      setUploadProgress(null);
+      setDownloadingMap({});
+      if (genericFileInputRef.current) {
+        genericFileInputRef.current.value = '';
+      }
       setComposerFeedback(null);
       setDetailFeedback(null);
       setPrivacyMasked(false);
@@ -562,6 +595,9 @@ export function App() {
         return { clip: full, serverTime: Date.now() + offsetRef.current };
       }
       return undefined;
+    }
+    if (selectedClipSummary.kind === 'file') {
+      return { clip: selectedClipSummary, serverTime: Date.now() + offsetRef.current };
     }
     const full: ImageClipDetail = {
       ...selectedClipSummary,
@@ -922,6 +958,24 @@ export function App() {
     writeStoredDeviceAlias(val.trim() || '本机设备');
   };
 
+  const clearStagedFile = useCallback(
+    (options?: { readonly abortServerUpload?: boolean }) => {
+      uploadAbortRef.current?.abort();
+      uploadAbortRef.current = null;
+      const pendingUploadId = activeUploadIdRef.current;
+      activeUploadIdRef.current = null;
+      if (options?.abortServerUpload !== false && pendingUploadId) {
+        void api.abortFileUpload(pendingUploadId).catch(() => {});
+      }
+      setStagedFile(null);
+      setUploadProgress(null);
+      if (genericFileInputRef.current) {
+        genericFileInputRef.current.value = '';
+      }
+    },
+    [api],
+  );
+
   const clearStagedImage = useCallback(() => {
     if (stagedImageRef.current) {
       URL.revokeObjectURL(stagedImageRef.current.previewUrl);
@@ -933,11 +987,45 @@ export function App() {
     }
   }, []);
 
+  const stageGenericFile = useCallback(
+    (file: File) => {
+      setComposerFeedback(null);
+      if (session && !session.limits.filesEnabled) {
+        setComposerFeedback({ tone: 'warn', text: '当前站点尚未配置 R2 文件存储，暂不支持发送文件。' });
+        return;
+      }
+      if (file.size <= 0) {
+        setComposerFeedback({ tone: 'warn', text: '不能发送空文件。' });
+        return;
+      }
+      if (file.size > LIMITS.FILE_MAX_BYTES) {
+        setComposerFeedback({
+          tone: 'danger',
+          text: `文件超过 50 MiB 上限（当前 ${formatBytes(file.size)}）。`,
+        });
+        return;
+      }
+      clearStagedImage();
+      clearStagedFile();
+      setStagedFile(file);
+      setUploadProgress(null);
+      setDraftIdempotencyKey(generateIdempotencyKey());
+      if (usage && usage.totalBytes + file.size > usage.maxBytes) {
+        setComposerFeedback({
+          tone: 'warn',
+          text: `个人空间剩余 ${formatBytes(Math.max(0, usage.maxBytes - usage.totalBytes))}，发送前请先删除部分旧记录。`,
+        });
+      }
+    },
+    [clearStagedFile, clearStagedImage, session, usage],
+  );
+
   const stageImageFile = useCallback(
     async (file: Blob) => {
       setComposerFeedback(null);
       setImageProcessing(true);
       clearStagedImage();
+      clearStagedFile();
       try {
         const owner = authGeneration.current;
         const { processImageForUpload } = await loadImageProcessor();
@@ -958,7 +1046,7 @@ export function App() {
         setImageProcessing(false);
       }
     },
-    [clearStagedImage],
+    [clearStagedFile, clearStagedImage],
   );
 
   const handleFileInputChange = (event: ChangeEvent<HTMLInputElement>) => {
@@ -970,45 +1058,81 @@ export function App() {
       return;
     }
     const file = files[0];
+    event.target.value = '';
     if (file) {
       void stageImageFile(file);
     }
   };
 
+  const handleGenericFileInputChange = (event: ChangeEvent<HTMLInputElement>) => {
+    const files = event.target.files;
+    if (!files || files.length === 0) return;
+    if (files.length > 1) {
+      setComposerFeedback({ tone: 'warn', text: '每次仅支持发送一个文件。' });
+      event.target.value = '';
+      return;
+    }
+    const file = files[0];
+    event.target.value = '';
+    if (file) stageGenericFile(file);
+  };
+
   const handlePasteInTextarea = (event: ClipboardEvent<HTMLTextAreaElement>) => {
     const dt = event.clipboardData;
     if (!dt) return;
-    const imageFiles: File[] = [];
+    const files: File[] = [];
     for (const item of Array.from(dt.items)) {
-      if (item.kind === 'file' && item.type.startsWith('image/')) {
+      if (item.kind === 'file') {
         const file = item.getAsFile();
-        if (file) imageFiles.push(file);
+        if (file) files.push(file);
       }
     }
-    if (imageFiles.length > 1) {
+    if (files.length > 1) {
       event.preventDefault();
-      setComposerFeedback({ tone: 'warn', text: '一次仅支持粘贴一张图片。' });
+      setComposerFeedback({ tone: 'warn', text: '一次仅支持粘贴一张图片或一个文件。' });
       return;
     }
-    if (imageFiles.length === 1 && imageFiles[0]) {
+    const pasted = files[0];
+    if (pasted) {
       event.preventDefault();
-      void stageImageFile(imageFiles[0]);
+      const staticImage =
+        pasted.type === 'image/png' || pasted.type === 'image/jpeg' || pasted.type === 'image/webp';
+      if (staticImage && pasted.size <= LIMITS.IMAGE_INPUT_MAX_BYTES) {
+        void stageImageFile(pasted);
+      } else {
+        stageGenericFile(pasted);
+      }
     }
   };
 
   const handleDrop = (event: DragEvent<HTMLDivElement>) => {
     event.preventDefault();
     setDragActive(false);
+    const items = Array.from(event.dataTransfer.items ?? []);
+    if (
+      items.some((item) => {
+        const entry = (item as DataTransferItem & { webkitGetAsEntry?: () => { isDirectory?: boolean } | null }).webkitGetAsEntry?.();
+        return Boolean(entry?.isDirectory);
+      })
+    ) {
+      setComposerFeedback({ tone: 'warn', text: '不支持直接拖放文件夹，请先压缩后再发送。' });
+      return;
+    }
     const files = Array.from(event.dataTransfer.files);
     if (files.length === 0) return;
     if (files.length > 1) {
-      setComposerFeedback({ tone: 'warn', text: '一次仅支持拖放一张静态图片。' });
+      setComposerFeedback({ tone: 'warn', text: '一次仅支持拖放一个文件或一张图片。' });
       return;
     }
     const file = files[0];
-    if (file) {
+    if (!file) return;
+    const staticImage =
+      file.type === 'image/png' || file.type === 'image/jpeg' || file.type === 'image/webp';
+    if (staticImage && file.size <= LIMITS.IMAGE_INPUT_MAX_BYTES) {
       void stageImageFile(file);
+      return;
     }
+    stageGenericFile(file);
   };
 
   const handleManualPasteButton = async () => {
@@ -1133,8 +1257,72 @@ export function App() {
       return;
     }
 
+    if (stagedFile) {
+      const file = stagedFile;
+      const owner = authGeneration.current;
+      const prevRevision = revisionRef.current;
+      const prevItemCount = usage?.itemCount ?? 0;
+      const controller = new AbortController();
+      uploadAbortRef.current = controller;
+      setSending(true);
+      setUploadProgress('准备上传…');
+      try {
+        const res = await api.uploadFile({
+          file,
+          fileName: file.name || 'file',
+          mimeType: file.type || 'application/octet-stream',
+          deviceAlias: effectiveAlias,
+          idempotencyKey: draftIdempotencyKey,
+          signal: controller.signal,
+          onUploadStarted: (uploadId) => {
+            if (owner === authGeneration.current) {
+              activeUploadIdRef.current = uploadId;
+            }
+          },
+          onProgress: (completed, total) => {
+            if (owner === authGeneration.current) {
+              setUploadProgress(`正在加密发送 ${completed}/${total}`);
+            }
+          },
+        });
+        if (owner !== authGeneration.current) return;
+        activeUploadIdRef.current = null;
+        const uid = userIdRef.current;
+        if (uid) prependClipToCache(uid, res.clip, res);
+        clearStagedFile({ abortServerUpload: false });
+        setDraftIdempotencyKey(generateIdempotencyKey());
+        setRevision(res.revision);
+        setUsage(res.usage);
+        setServerOffsetMs(res.serverTime - Date.now());
+        setLastSyncedAt(Date.now());
+        coordinatorRef.current?.broadcastMutation(res.revision);
+        if (res.revision > prevRevision + 1 || res.usage.itemCount <= prevItemCount) {
+          void refreshClips('background');
+        }
+        showToast(res.idempotentReplay ? '已确认该文件此前发送成功' : '文件已加密发送');
+      } catch (err) {
+        if (owner !== authGeneration.current) return;
+        if (isAbortError(err)) {
+          setUploadProgress(null);
+          showToast('已取消文件上传');
+        } else {
+          const msg = handleApiFailure(err, '发送文件失败，已保留所选文件，可直接重试。');
+          setComposerFeedback({ tone: 'danger', text: msg });
+          setUploadProgress(null);
+        }
+      } finally {
+        if (uploadAbortRef.current === controller) {
+          uploadAbortRef.current = null;
+        }
+        if (owner === authGeneration.current) {
+          setSending(false);
+        }
+      }
+      return;
+    }
+
     if (draftText.trim().length === 0) {
-      setComposerFeedback({ tone: 'warn', text: '不能发送空白文本，请输入内容或选择图片。' });
+      setComposerFeedback({ tone: 'warn', text: '不能发送空白文本，请输入内容、图片或文件。' });
       return;
     }
 
@@ -1220,7 +1408,65 @@ export function App() {
     return () => window.clearTimeout(timer);
   }, [copied]);
 
+  const downloadFileClip = async (clip: Extract<ClipSummary, { kind: 'file' }>) => {
+    if (downloadAbortsRef.current.has(clip.id)) return;
+    const owner = authGeneration.current;
+    const controller = new AbortController();
+    downloadAbortsRef.current.set(clip.id, controller);
+    setDownloadingMap((prev) => ({ ...prev, [clip.id]: `0/${clip.chunkCount}` }));
+    try {
+      await api.downloadFileClip(clip, {
+        signal: controller.signal,
+        onProgress: (completed, total) => {
+          if (owner === authGeneration.current) {
+            setDownloadingMap((prev) => ({ ...prev, [clip.id]: `${completed}/${total}` }));
+          }
+        },
+        onObjectUrl: (url) => {
+          const timerId = window.setTimeout(() => {
+            URL.revokeObjectURL(url);
+            downloadObjectUrlsRef.current.delete(url);
+          }, 30_000);
+          downloadObjectUrlsRef.current.set(url, timerId);
+        },
+      });
+      if (owner === authGeneration.current) {
+        showToast('文件已开始下载');
+      }
+    } catch (err) {
+      if (owner !== authGeneration.current || isAbortError(err)) return;
+      if (err instanceof ApiClientError && err.status === 404) {
+        removeClipFromCache(clip.id);
+        if (selectedClipIdRef.current === clip.id) {
+          closeDetail();
+        }
+        showToast('该文件已被其他设备删除。');
+        return;
+      }
+      const msg = handleApiFailure(err, '下载文件失败。');
+      if (!(err instanceof ApiClientError && err.isAuthExpired)) {
+        showToast(msg);
+      }
+    } finally {
+      if (downloadAbortsRef.current.get(clip.id) === controller) {
+        downloadAbortsRef.current.delete(clip.id);
+      }
+      if (owner === authGeneration.current) {
+        setDownloadingMap((prev) => {
+          if (!(clip.id in prev)) return prev;
+          const next = { ...prev };
+          delete next[clip.id];
+          return next;
+        });
+      }
+    }
+  };
+
   const copyFromList = async (clip: ClipSummary) => {
+    if (clip.kind === 'file') {
+      await downloadFileClip(clip);
+      return;
+    }
     if (clip.kind === 'text') {
       const inlineText = resolveInlineText(clip);
       if (inlineText !== null) {
@@ -1671,12 +1917,47 @@ export function App() {
           >
             <div className="composer-notice-row">
               <span className="visibility-tag"><Icon name="shield" /> 仅同账号可见，请勿发送敏感信息</span>
-              <span className={`byte-counter ${textByteCount > LIMITS.TEXT_MAX_BYTES ? 'over' : ''}`}>
-                {formatBytes(textByteCount)} / 64 KiB
-              </span>
+              {stagedFile ? (
+                <span className={`byte-counter ${stagedFile.size > LIMITS.FILE_MAX_BYTES ? 'over' : ''}`}>
+                  {formatBytes(stagedFile.size)} / 50 MiB
+                </span>
+              ) : (
+                <span className={`byte-counter ${textByteCount > LIMITS.TEXT_MAX_BYTES ? 'over' : ''}`}>
+                  {formatBytes(textByteCount)} / 64 KiB
+                </span>
+              )}
             </div>
 
-            {stagedImage ? (
+            {stagedFile ? (
+              <div className="staged-image-card staged-file-card" data-testid="staged-file-card">
+                <div className={`clip-type file`} aria-hidden="true">
+                  <Icon name="file" />
+                </div>
+                <div className="staged-image-meta">
+                  <div className="staged-meta-lines">
+                    <span>
+                      文件：<strong>{stagedFile.name || 'file'}</strong>
+                    </span>
+                    <span>
+                      大小：<strong>{formatBytes(stagedFile.size)}</strong>（上限 50 MiB，分块加密传输）
+                    </span>
+                    {uploadProgress && <span>{uploadProgress}</span>}
+                  </div>
+                  <div className="staged-warning">
+                    文件不会在页面中打开。确认后加密发送，该账号下的所有登录设备可下载。
+                  </div>
+                  <div>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => clearStagedFile()}
+                    >
+                      {sending ? '取消上传' : '取消文件'}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ) : stagedImage ? (
               <div className="staged-image-card" data-testid="staged-image-card">
                 <img
                   src={stagedImage.previewUrl}
@@ -1715,7 +1996,7 @@ export function App() {
                   data-testid="composer-textarea"
                   autoFocus={window.matchMedia('(pointer: fine)').matches}
                   aria-label="发送内容"
-                  placeholder="粘贴文本、代码或截图，也可以拖入图片…"
+                  placeholder="粘贴文本、代码或截图，也可以拖入图片或 50 MiB 以内的文件…"
                   value={draftText}
                   onChange={(e) => {
                     setDraftText(e.target.value);
@@ -1729,7 +2010,7 @@ export function App() {
               </div>
             )}
 
-            {suspectedSecrets.length > 0 && !stagedImage && (
+            {suspectedSecrets.length > 0 && !stagedImage && !stagedFile && (
               <div className="banner banner-danger" role="alert" data-testid="secret-block-alert">
                 <span>
                   本地安全拦截：检测到疑似凭据（{suspectedSecrets.map((s) => s.label).join('、')}
@@ -1763,12 +2044,29 @@ export function App() {
               >
                 <Icon name="image" />{imageProcessing ? '处理中' : '图片'}
               </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={sending || imageProcessing || (session ? !session.limits.filesEnabled : false)}
+                title={session && !session.limits.filesEnabled ? '当前站点尚未配置 R2 文件存储' : undefined}
+                onClick={() => genericFileInputRef.current?.click()}
+              >
+                <Icon name="file" />文件
+              </button>
               <input
                 ref={fileInputRef}
                 type="file"
                 accept="image/png,image/jpeg,image/webp"
                 className="hidden-file-input"
+                data-testid="image-file-input"
                 onChange={handleFileInputChange}
+              />
+              <input
+                ref={genericFileInputRef}
+                type="file"
+                className="hidden-file-input"
+                data-testid="generic-file-input"
+                onChange={handleGenericFileInputChange}
               />
             </div>
 
@@ -1783,13 +2081,14 @@ export function App() {
                   imageProcessing ||
                   (siteStatus ? !siteStatus.writesAllowed : false) ||
                   (!stagedImage &&
+                    !stagedFile &&
                     (draftText.trim().length === 0 ||
                       textByteCount > LIMITS.TEXT_MAX_BYTES ||
                       suspectedSecrets.length > 0))
                 }
                 onClick={() => void handleSend()}
               >
-                <Icon name="send" />{sending ? '发送中…' : stagedImage ? '确认发送图片' : '发送'}
+                <Icon name="send" />{uploadProgress && sending ? uploadProgress : sending ? '发送中…' : stagedFile ? '确认发送文件' : stagedImage ? '确认发送图片' : '发送'}
               </button>
             </div>
           </div>
@@ -1855,12 +2154,14 @@ export function App() {
                 items.map((clip) => {
                   const isLocal = clip.deviceAlias === normalizedOwnAlias;
                   const kind = clip.kind === 'image' ? 'image'
+                    : clip.kind === 'file' ? 'file'
                     : /^https?:\/\/\S+$/i.test(clip.textPreview.trim()) ? 'link'
                     : /^(?:select\b|const |let |var |function |import |from |def |class |[\[{<])|=>|[;{}]\s*$/im.test(clip.textPreview.trim()) ? 'code'
                     : 'text';
                   const isCopied = copied?.id === clip.id;
                   const isSelected = clip.id === selectedClipId;
                   const isDeleting = deletingIds.has(clip.id);
+                  const downloadProgress = clip.kind === 'file' ? downloadingMap[clip.id] : undefined;
                   return (
                     <article
                       key={clip.id}
@@ -1882,7 +2183,9 @@ export function App() {
                         <span className={kind === 'code' ? 'clip-text-preview multiline' : 'clip-text-preview'}>
                           {clip.kind === 'text'
                             ? clip.textPreview + (clip.textTruncated ? '…' : '')
-                            : `${clip.mimeType.slice(6).toUpperCase()} 图片 · ${clip.imageWidth} × ${clip.imageHeight} px`}
+                            : clip.kind === 'file'
+                              ? clip.fileName
+                              : `${clip.mimeType.slice(6).toUpperCase()} 图片 · ${clip.imageWidth} × ${clip.imageHeight} px`}
                         </span>
                         <span className="clip-meta">
                           <span>{isLocal ? '本机' : clip.deviceAlias}</span>
@@ -1894,16 +2197,17 @@ export function App() {
                         <button
                           type="button"
                           className={`btn quick-copy ${isCopied ? 'copied' : ''}`}
-                          aria-label={clip.kind === 'text' ? '复制文本' : '复制图片'}
+                          aria-label={clip.kind === 'text' ? '复制文本' : clip.kind === 'file' ? '下载文件' : '复制图片'}
+                          disabled={Boolean(downloadProgress)}
                           onClick={() => void copyFromList(clip)}
                         >
-                          <Icon name={isCopied ? 'check' : 'copy'} /><span>{isCopied ? '已复制' : '复制'}</span>
+                          <Icon name={clip.kind === 'file' ? 'download' : isCopied ? 'check' : 'copy'} /><span>{clip.kind === 'file' ? (downloadProgress ?? '下载') : isCopied ? '已复制' : '复制'}</span>
                         </button>
                         <Popconfirm
                           title="确认删除这条记录？"
                           description="将从所有设备同步移除，删除后无法恢复。"
                           triggerClassName="btn btn-danger quick-delete"
-                          triggerAriaLabel={clip.kind === 'text' ? '删除文本' : '删除图片'}
+                          triggerAriaLabel={clip.kind === 'text' ? '删除文本' : clip.kind === 'file' ? '删除文件' : '删除图片'}
                           triggerDisabled={isDeleting}
                           triggerChildren={
                             <>
@@ -1989,7 +2293,7 @@ export function App() {
                             : `来自 ${activeClip.deviceAlias}`}
                         </span>
                         <span className="badge badge-kind">
-                          {activeClip.kind === 'text' ? '纯文本' : '静态图片'}
+                          {activeClip.kind === 'text' ? '纯文本' : activeClip.kind === 'file' ? '文件' : '静态图片'}
                         </span>
                       </div>
                       <div className="detail-meta-row">
@@ -2000,6 +2304,7 @@ export function App() {
                             {activeClip.imageWidth} × {activeClip.imageHeight} px
                           </span>
                         )}
+                        {activeClip.kind === 'file' && <span>{activeClip.fileName}</span>}
                       </div>
                     </div>
 
@@ -2016,6 +2321,16 @@ export function App() {
                           }}
                         >
                           {isTruncatedTextLoading ? '加载中…' : '一键复制'}
+                        </button>
+                      ) : activeClip.kind === 'file' ? (
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          disabled={Boolean(downloadingMap[activeClip.id])}
+                          onClick={() => void downloadFileClip(activeClip)}
+                        >
+                          <Icon name="download" />
+                          {downloadingMap[activeClip.id] ? `正在下载 ${downloadingMap[activeClip.id]}` : '下载文件'}
                         </button>
                       ) : (
                         <>
@@ -2062,7 +2377,14 @@ export function App() {
                     </div>
                   )}
 
-                  {activeClip.kind === 'text' ? (
+                  {activeClip.kind === 'file' ? (
+                    <div className="detail-file-stage" data-testid="detail-file">
+                      <Icon name="file" />
+                      <p className="detail-file-name">{activeClip.fileName}</p>
+                      <p className="detail-file-sub">{formatBytes(activeClip.payloadBytes)} · {activeClip.chunkCount} 个加密分块</p>
+                      <p className="detail-file-sub">文件仅供下载，不会在页面中打开。</p>
+                    </div>
+                  ) : activeClip.kind === 'text' ? (
                     detailClip?.kind === 'text' ? (
                       <pre className="detail-text-body" data-testid="detail-text-body">
                         {detailClip.text}
@@ -2232,7 +2554,7 @@ export function App() {
           确认清空全部记录？
         </h2>
         <p style={{ margin: 0, fontSize: 13, color: 'var(--ink-secondary)' }}>
-          将立即删除您空间内的全部文本和图片（所有登录设备下次同步后均会移除）。已复制到本地或已下载的副本无法远程擦除。
+          将立即删除您空间内的全部文本、图片和文件（所有登录设备下次同步后均会移除）。已复制到本地或已下载的副本无法远程擦除。
         </p>
         <div className="dialog-actions">
           <button

@@ -4,12 +4,12 @@
 
 面向**获准使用的个人设备**的自托管多用户双向剪贴板，基于 **Cloudflare Workers Free + Static Assets + D1 + Cloudflare Access Free** 构建。
 
-- 同一账号登录多台个人设备，双向手动发送文本、代码或静态截图（PNG / JPEG / WebP），按时间倒序同步。
+- 同一账号登录多台个人设备，双向手动发送文本、代码、静态截图（PNG / JPEG / WebP）或 **50 MiB 以内的文件**，按时间倒序同步。
 - **双轨身份安全模型**：
   - 普通用户与管理员个人空间（`/`、`/api/v1/*`）：中文响应式**邮箱 + 密码**登录，**禁止公开注册**，服务端可撤销 HttpOnly 会话 Cookie，支持 **7 天空闲滑动续期 / 最长连续 30 天**（仅真实用户操作续期，后台轮询与隐藏标签页不续期）。
   - 唯一超级管理员后台与恢复入口（`/admin`、`/admin/api/*`）：由 **Cloudflare Access 邮箱一次性验证码** 独立保护，Worker 侧完整校验 RS256 签名、`iss`、`aud`、时效、`SUPER_ADMIN_EMAIL` 及 `(auth_issuer, auth_subject)` 主体绑定。
 - 代码仓库公开，**数据严格私有且按账号强隔离**；任一关键认证或加密配置缺失时默认拒绝访问（Fail-Closed，HTTP `503`）。
-- 个人轻量使用以 Cloudflare 增量费用 **0 元** 为目标（不启用 R2、Images、KV、Durable Objects 或付费 Worker）。
+- 个人轻量使用以 Cloudflare 增量费用 **0 元** 为目标。文本和图片仍只放在 D1；文件先加密再分块写入 **R2 免费额度**（10 GB 存储、无出站流量费）。不启用 Images、KV、Durable Objects 或付费 Worker。
 
 > **合规与使用边界**：本工具仅适用于个人设备和明确获准双向传输的环境。网站可达或账号可登录均不代表组织已批准。本工具不会自动监控系统剪贴板、不会模拟键盘、不会绕过企业终端管控，也不提供公开分享链接。请仅传输允许存放在个人服务的低敏内容。
 
@@ -27,6 +27,7 @@
   - 登录失败按邮箱哈希与 IP 哈希双维度限流（默认 15 分钟内单邮箱 5 次、单 IP 20 次触发 429 锁定），对不存在/禁用账号执行等时伪校验并返回统一错误，防止账号枚举；敏感凭据与剪贴板正文绝不落日志。
 - **应用层加密与图片安全**：
   - 正文、缩略图、主图均使用 Worker Secret `CLIP_ENC_KEYS` 托管的版本化密钥（HKDF + AES-GCM-256）和独立随机 96-bit nonce 加密，AAD 绑定 `userId|clipId|blobKind|expiresAt`（升级迁移完全兼容历史密文）。
+  - **文件（≤ 50 MiB）** 按 1 MiB 分块加密后写入 R2（适配 Workers Free 的 10 ms CPU 预算，不把密文塞进 D1）。下载时按块取回，在浏览器拼成原文件；响应固定为 `application/octet-stream` 附件，不在页面内打开 HTML/SVG。文件名会去掉路径和控制字符。未完成的上传会在过期后清理，不计入配额。
   - 浏览器解码前校验 10 MiB / 1600 万像素上限，Canvas 重绘去 EXIF/GPS 并压缩（长边 ≤ 2560 px、主图 ≤ 1 MiB、缩略图 ≤ 32 KiB），二进制 `multipart/form-data` 上传；服务端严格校验静态 PNG/JPEG/WebP 魔数与尺寸（拒绝 SVG、GIF、APNG、动态 WebP 及伪装文件）。
   - 前端本地拦截疑似私钥、令牌、密码及数据库连接串；后台隐藏页面立即遮蔽预览，返回前台立即检查本地账号与有效期，按原轮询周期静默同步；退出或登录失效立即清屏、撤销 Object URL 并清理存储。
 
@@ -38,7 +39,7 @@
 
 ### 1. 最少前置条件
 
-1. 一个 **Cloudflare Free** 账号（无需付费套餐，不启用 R2 / KV / Durable Objects）。
+1. 一个 **Cloudflare Free** 账号（无需付费套餐。文件传输使用 R2 免费额度；不启用 KV / Durable Objects）。首次用命令行部署前创建存储桶：`npx wrangler r2 bucket create clip-bridge-files`。Deploy Button 会按 `wrangler.jsonc` 的 `FILES` 绑定准备同名桶。
 2. 一个已托管在 Cloudflare DNS 的个人域名（用于绑定独立子域，如 `clip.example.com`）。
 3. 在 Cloudflare Dashboard 启用 **Zero Trust（Free 方案）**，用于配置 `/admin` 管理员入口的 Access 邮箱一次性验证码。
 

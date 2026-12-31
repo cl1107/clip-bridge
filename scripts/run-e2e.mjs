@@ -12,6 +12,7 @@ const ROOT = process.cwd();
 const CLIENT_DIR = resolve(ROOT, 'dist/client');
 const MIGRATION_0001_SQL = readFileSync(resolve(ROOT, 'migrations/0001_init.sql'), 'utf8');
 const MIGRATION_0002_SQL = readFileSync(resolve(ROOT, 'migrations/0002_multi_user.sql'), 'utf8');
+const MIGRATION_0003_SQL = readFileSync(resolve(ROOT, 'migrations/0003_file_transfer.sql'), 'utf8');
 
 function findChromiumExecutable() {
   if (process.env.CHROMIUM_PATH && existsSync(process.env.CHROMIUM_PATH)) {
@@ -215,10 +216,13 @@ async function main() {
     modules: true,
     script: 'export default { fetch() { return new Response("ok"); } }',
     d1Databases: { DB: `e2e-db-${crypto.randomUUID()}` },
+    r2Buckets: { FILES: `e2e-files-${crypto.randomUUID()}` },
   });
   const db = await mf.getD1Database('DB');
+  const files = await mf.getR2Bucket('FILES');
   await applyMigrationSql(db, MIGRATION_0001_SQL);
   await applyMigrationSql(db, MIGRATION_0002_SQL);
+  await applyMigrationSql(db, MIGRATION_0003_SQL);
 
   const signer = await createRsaSigner('e2e-key-1');
   const teamDomain = 'e2e-team.cloudflareaccess.com';
@@ -251,6 +255,7 @@ async function main() {
         });
         const webRes = await app.fetch(webReq, {
           DB: db,
+          FILES: files,
           APP_ORIGIN: serverOrigin,
           ACCESS_TEAM_DOMAIN: teamDomain,
           ACCESS_AUD: aud,
@@ -397,7 +402,7 @@ async function main() {
     await pageA1.waitForSelector('text=SELECT id, name');
 
     // Send 64x48 transparent PNG
-    await pageA1.setInputFiles('input[type="file"]', {
+    await pageA1.setInputFiles('[data-testid="image-file-input"]', {
       name: 'chart.png',
       mimeType: 'image/png',
       buffer: createSamplePngBuffer(),
@@ -413,13 +418,13 @@ async function main() {
     );
     assert(aliceClipIds.length === 2, `Expected 2 Alice clips, got ${aliceClipIds.length}`);
 
-    // Drag the selector, then switch with the keyboard and restore the full feed.
+    // Drag the selector (4 tabs: 全部 / 文本 / 图片 / 文件), then switch with keyboard and restore.
     const filters = pageA1.getByRole('radiogroup', { name: '类型筛选' });
     const bounds = await filters.boundingBox();
     const midY = bounds.y + bounds.height / 2;
-    await pageA1.mouse.move(bounds.x + bounds.width / 6, midY);
+    await pageA1.mouse.move(bounds.x + bounds.width / 8, midY);
     await pageA1.mouse.down();
-    await pageA1.mouse.move(bounds.x + bounds.width * 5 / 6, midY, { steps: 8 });
+    await pageA1.mouse.move(bounds.x + bounds.width * 5 / 8, midY, { steps: 8 });
     await pageA1.mouse.up();
     await pageA1.waitForSelector('article:has-text("SELECT id, name")', { state: 'hidden' });
     assert(await filters.getByRole('radio', { name: '图片' }).isChecked(), 'Drag selects images');
@@ -427,6 +432,35 @@ async function main() {
     await pageA1.waitForSelector('article:has-text("SELECT id, name")');
     assert(await filters.getByRole('radio', { name: '文本' }).isChecked(), 'Arrow selects text');
     await pageA1.keyboard.press('Home');
+    await pageA1.waitForSelector('article:has-text("64 × 48 px")');
+
+    // Upload, filter, inspect detail, download, and delete an encrypted file clip.
+    const filePayload = Buffer.from('clip-bridge-e2e-file-payload\n第二行测试');
+    await pageA1.setInputFiles('[data-testid="generic-file-input"]', {
+      name: 'e2e-notes.txt',
+      mimeType: 'text/plain',
+      buffer: filePayload,
+    });
+    await pageA1.waitForSelector('[data-testid="staged-file-card"]');
+    await pageA1.click('button:has-text("确认发送文件")');
+    await pageA1.waitForSelector('article:has-text("e2e-notes.txt")');
+    await filters.getByRole('radio', { name: '文件' }).click();
+    assert(await filters.getByRole('radio', { name: '文件' }).isChecked(), 'File filter selected');
+    await pageA1.waitForSelector('article:has-text("e2e-notes.txt")');
+    const [download] = await Promise.all([
+      pageA1.waitForEvent('download'),
+      pageA1.getByRole('button', { name: '下载文件' }).click(),
+    ]);
+    assert(download.suggestedFilename() === 'e2e-notes.txt', `Unexpected download filename: ${download.suggestedFilename()}`);
+    const downloadPath = await download.path();
+    assert(downloadPath && readFileSync(downloadPath).equals(filePayload), 'Downloaded file bytes match original');
+    await pageA1.locator('article:has-text("e2e-notes.txt") .clip-open').click();
+    await pageA1.waitForSelector('[data-testid="detail-file"]');
+    await pageA1.getByRole('button', { name: '关闭弹窗' }).click();
+    await pageA1.locator('article:has-text("e2e-notes.txt")').getByRole('button', { name: '删除文件' }).click();
+    await pageA1.getByRole('button', { name: '确认删除' }).click();
+    await pageA1.waitForSelector('article:has-text("e2e-notes.txt")', { state: 'hidden' });
+    await filters.getByRole('radio', { name: '全部' }).click();
     await pageA1.waitForSelector('article:has-text("64 × 48 px")');
 
     // Inspect the browser-generated clipboard payloads without touching the host clipboard.

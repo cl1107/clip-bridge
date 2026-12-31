@@ -5,6 +5,7 @@ export type BlobKind = 'text' | 'thumb' | 'image';
 
 export interface Env {
   readonly DB: D1Database;
+  readonly FILES?: R2Bucket;
   readonly ASSETS?: Fetcher;
   readonly APP_ORIGIN?: string;
   readonly ACCESS_TEAM_DOMAIN?: string;

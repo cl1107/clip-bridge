@@ -127,6 +127,10 @@ a { text-underline-offset: 4px; }
 .shortcut-hint { font-family: Menlo, monospace; font-size: 12px; }
 .hidden-file-input { display: none; }
 .staged-image-card { display: flex; gap: 18px; flex-wrap: wrap; align-items: center; }
+.detail-file-stage { display: grid; gap: 8px; justify-items: start; padding: 18px; border-radius: 12px; }
+.detail-file-stage p { margin: 0; }
+.detail-file-name { font-weight: 600; font-size: 15px; overflow-wrap: anywhere; }
+.detail-file-sub { font-size: 13px; color: var(--ink-secondary); }
 .staged-image-thumb { width: min(260px,100%); max-height: 220px; object-fit: contain; }
 .staged-image-meta, .staged-meta-lines { display: grid; gap: 6px; font-size: 13px; flex: 1 1 260px; }
 .staged-warning { padding: 8px; }
@@ -480,7 +484,7 @@ dialog.app-dialog::backdrop { backdrop-filter: none; }
 }
 @media (max-width: 760px) and (min-height: 560px) {
   .app-shell:not(.admin) { padding-bottom: calc(104px + env(safe-area-inset-bottom)); }
-  .writer:not(:has(.staged-image-card)) .composer-actions {
+  .writer:not(:has(.staged-image-card, .staged-file-card)) .composer-actions {
     position: fixed;
     z-index: 4;
     bottom: calc(12px + env(safe-area-inset-bottom));
@@ -598,7 +602,7 @@ a { text-decoration-color: var(--accent); }
 }
 dialog::backdrop { background: #0008; backdrop-filter: none; }
 dialog.lightbox-dialog { color: white; background: #151517; }
-dialog .detail-text-body, dialog .detail-text-loading, dialog .detail-image-stage { background: var(--group); color: var(--ink); }
+dialog .detail-text-body, dialog .detail-text-loading, dialog .detail-image-stage, dialog .detail-file-stage { background: var(--group); color: var(--ink); }
 .detail-text-preview-partial { color: var(--ink-secondary); }
 .detail-loading-hint { color: var(--ink-muted); }
 .detail-image-skeleton { background: var(--field); }
@@ -650,14 +654,14 @@ dialog[aria-label="账号与设备"] .auth-form { gap: 8px; }
 .login-fields .form-input { border: none; padding-inline: 3px; }
 .login-fields .auth-submit-btn { margin-top: 20px; }
 .filter-tabs {
-  position: relative; isolation: isolate; display: grid; grid-template-columns: repeat(3,1fr);
-  width: 218px; padding: 3px; background: var(--control); border-radius: 24px;
+  position: relative; isolation: isolate; display: grid; grid-template-columns: repeat(4,1fr);
+  width: 292px; padding: 3px; background: var(--control); border-radius: 24px;
   user-select: none; -webkit-user-select: none; touch-action: pan-y;
 }
 .filter-tabs button { height: 34px; border-radius: 24px; font-weight: 500; }
 .filter-tabs [aria-checked=true] { font-weight: 650; color: #fff; }
 .lens {
-  position: absolute; inset: 3px auto 3px 3px; width: calc((100% - 6px) / 3);
+  position: absolute; inset: 3px auto 3px 3px; width: calc((100% - 6px) / 4);
   border-radius: 24px; background: var(--accent); z-index: -1;
   box-shadow: inset 0 1px 1px #ffffff80, 0 2px 6px #0002;
 }
@@ -675,7 +679,7 @@ dialog[aria-label="账号与设备"] .auth-form { gap: 8px; }
 @media (max-width: 760px) {
   .admin .topbar { top: 0; }
   .admin .account-pill { top: 66px; }
-  .filter-tabs { width: 44%; background: var(--control); }
+  .filter-tabs { width: min(100%, 320px); background: var(--control); }
   .filter-tabs button { height: 38px; font-size: 13px; }
   .quick-copy { min-width: 44px; }
   .filter-tabs button { min-width: 0; }

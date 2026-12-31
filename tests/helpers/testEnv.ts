@@ -7,6 +7,7 @@ import type { Env, JwkKey, JwksDocument, SafeLogEntry } from '../../src/worker/t
 
 export const MIGRATION_0001_SQL = readFileSync(resolve(process.cwd(), 'migrations/0001_init.sql'), 'utf8');
 export const MIGRATION_0002_SQL = readFileSync(resolve(process.cwd(), 'migrations/0002_multi_user.sql'), 'utf8');
+export const MIGRATION_0003_SQL = readFileSync(resolve(process.cwd(), 'migrations/0003_file_transfer.sql'), 'utf8');
 
 function base64UrlEncode(bytes: Uint8Array): string {
   return Buffer.from(bytes)
@@ -87,6 +88,7 @@ export interface AuthedUserContext {
 export interface TestHarness {
   readonly mf: Miniflare;
   readonly db: D1Database;
+  readonly files: R2Bucket;
   readonly origin: string;
   readonly teamDomain: string;
   readonly issuer: string;
@@ -152,12 +154,15 @@ export async function createTestHarness(
     modules: true,
     script: 'export default { fetch() { return new Response("ok"); } }',
     d1Databases: { DB: `test-db-${crypto.randomUUID()}` },
+    r2Buckets: { FILES: `test-files-${crypto.randomUUID()}` },
   });
 
   const db = (await mf.getD1Database('DB')) as unknown as D1Database;
+  const files = (await mf.getR2Bucket('FILES')) as unknown as R2Bucket;
   await applyMigrationSql(db, MIGRATION_0001_SQL);
   if (options.applyV2Migration !== false) {
     await applyMigrationSql(db, MIGRATION_0002_SQL);
+    await applyMigrationSql(db, MIGRATION_0003_SQL);
   }
 
   const authority = await createTestRsaAuthority('kid-v1');
@@ -189,6 +194,7 @@ export async function createTestHarness(
 
   const env: Env = {
     DB: db,
+    FILES: files,
     APP_ORIGIN: origin,
     ACCESS_TEAM_DOMAIN: teamDomain,
     ACCESS_AUD: aud,
@@ -200,6 +206,7 @@ export async function createTestHarness(
   const harness: TestHarness = {
     mf,
     db,
+    files,
     origin,
     teamDomain,
     issuer,

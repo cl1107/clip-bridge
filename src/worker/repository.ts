@@ -14,6 +14,7 @@ import type {
   AdminUserSessionItem,
   AdminUserSummary,
   ClipSummary,
+  FileClipSummary,
   ImageClipSummary,
   SessionInfoSnapshot,
   SiteStatusSnapshot,
@@ -80,7 +81,10 @@ interface ClipDbRow {
   readonly sort_id: number;
   readonly id: string;
   readonly user_id: string;
-  readonly kind: 'text' | 'image';
+  readonly kind: 'text' | 'image' | 'file';
+  readonly file_name?: string | null;
+  readonly chunk_count?: number | null;
+  readonly chunk_size?: number | null;
   readonly device_alias: string;
   readonly idempotency_key: string;
   readonly payload_bytes: number;
@@ -1244,6 +1248,24 @@ async function rowToClipSummary(
     return summary;
   }
 
+  if (row.kind === 'file') {
+    const fileSummary: FileClipSummary = {
+      id: row.id,
+      sortId: row.sort_id,
+      kind: 'file',
+      mimeType: row.mime_type || 'application/octet-stream',
+      deviceAlias: row.device_alias,
+      payloadBytes: row.payload_bytes,
+      fileName: row.file_name || 'file',
+      chunkCount: row.chunk_count ?? 0,
+      chunkSize: row.chunk_size ?? LIMITS.FILE_CHUNK_BYTES,
+      ttlSeconds,
+      createdAt: row.created_at,
+      expiresAt: row.expires_at,
+    };
+    return fileSummary;
+  }
+
   const imageMime: SupportedImageMime = isSupportedImageMime(row.mime_type)
     ? row.mime_type
     : 'image/webp';
@@ -1276,7 +1298,7 @@ async function rowToClipSummary(
 export async function listUserClips(params: {
   readonly db: D1Database;
   readonly userId: UserId;
-  readonly kind: 'all' | 'text' | 'image';
+  readonly kind: 'all' | 'text' | 'image' | 'file';
   readonly cursor: number | null;
   readonly limit: number;
   readonly nowMs: number;
@@ -1303,6 +1325,7 @@ export async function listUserClips(params: {
       c.payload_bytes, c.text_char_count, c.mime_type,
       c.image_width, c.image_height, c.image_bytes,
       c.thumb_mime_type, c.thumb_width, c.thumb_height, c.thumb_bytes,
+      c.file_name, c.chunk_count, c.chunk_size,
       c.ttl_seconds, c.created_at, c.expires_at,
       b.key_version AS text_key_version,
       b.nonce AS text_nonce,
@@ -1336,6 +1359,7 @@ export async function getUserClipDetail(params: {
 }): Promise<
   | { readonly kind: 'text'; readonly summary: TextClipSummary; readonly text: string }
   | { readonly kind: 'image'; readonly summary: ImageClipSummary }
+  | { readonly kind: 'file'; readonly summary: FileClipSummary }
   | null
 > {
   const row = await params.db
@@ -1345,6 +1369,7 @@ export async function getUserClipDetail(params: {
          c.payload_bytes, c.text_char_count, c.mime_type,
          c.image_width, c.image_height, c.image_bytes,
          c.thumb_mime_type, c.thumb_width, c.thumb_height, c.thumb_bytes,
+         c.file_name, c.chunk_count, c.chunk_size,
          c.ttl_seconds, c.created_at, c.expires_at,
          b.key_version AS text_key_version,
          b.nonce AS text_nonce,
@@ -1377,6 +1402,11 @@ export async function getUserClipDetail(params: {
     const text = textDecoder.decode(plainBytes);
     const summary = (await rowToClipSummary(row, params.keyRing, text)) as TextClipSummary;
     return { kind: 'text', summary, text };
+  }
+
+  if (row.kind === 'file') {
+    const summary = (await rowToClipSummary(row, params.keyRing)) as FileClipSummary;
+    return { kind: 'file', summary };
   }
 
   const summary = (await rowToClipSummary(row, params.keyRing)) as ImageClipSummary;
@@ -1436,6 +1466,7 @@ async function findExistingByIdempotency(params: {
          c.payload_bytes, c.text_char_count, c.mime_type,
          c.image_width, c.image_height, c.image_bytes,
          c.thumb_mime_type, c.thumb_width, c.thumb_height, c.thumb_bytes,
+         c.file_name, c.chunk_count, c.chunk_size,
          c.ttl_seconds, c.created_at, c.expires_at,
          b.key_version AS text_key_version,
          b.nonce AS text_nonce,
@@ -1810,6 +1841,7 @@ export async function createClipAtomic(params: {
          payload_bytes, text_char_count, mime_type,
          image_width, image_height, image_bytes,
          thumb_mime_type, thumb_width, thumb_height, thumb_bytes,
+         file_name, chunk_count, chunk_size,
          ttl_seconds, created_at, expires_at
        FROM clips WHERE id = ?1 AND user_id = ?2`,
     )
@@ -1839,14 +1871,18 @@ export async function deleteUserClip(params: {
   readonly userId: UserId;
   readonly clipId: string;
   readonly nowMs: number;
-}): Promise<{ readonly deleted: boolean; readonly user: UserRow }> {
+}): Promise<{
+  readonly deleted: boolean;
+  readonly deletedKind: 'text' | 'image' | 'file' | null;
+  readonly user: UserRow;
+}> {
   const existing = await params.db
-    .prepare('SELECT id, idempotency_key FROM clips WHERE id = ?1 AND user_id = ?2')
+    .prepare('SELECT id, kind, idempotency_key FROM clips WHERE id = ?1 AND user_id = ?2')
     .bind(params.clipId, params.userId)
-    .first<{ id: string; idempotency_key: string }>();
+    .first<{ id: string; kind: 'text' | 'image' | 'file'; idempotency_key: string }>();
 
   if (!existing) {
-    return { deleted: false, user: await getUserById(params.db, params.userId) };
+    return { deleted: false, deletedKind: null, user: await getUserById(params.db, params.userId) };
   }
 
   const tombstoneExpiresAt = params.nowMs + LIMITS.TOMBSTONE_TTL_MS;
@@ -1856,6 +1892,12 @@ export async function deleteUserClip(params: {
       .bind(existing.id, params.userId),
     params.db
       .prepare('DELETE FROM clips WHERE id = ?1 AND user_id = ?2')
+      .bind(existing.id, params.userId),
+    params.db
+      .prepare('DELETE FROM clip_file_chunks WHERE clip_id = ?1 AND user_id = ?2')
+      .bind(existing.id, params.userId),
+    params.db
+      .prepare('DELETE FROM file_uploads WHERE clip_id = ?1 AND user_id = ?2')
       .bind(existing.id, params.userId),
     params.db
       .prepare(
@@ -1886,17 +1928,32 @@ export async function deleteUserClip(params: {
 
   const deletedChanges = results[1]?.meta.changes ?? 0;
   const updatedUser = await getUserById(params.db, params.userId);
-  return { deleted: deletedChanges > 0, user: updatedUser };
+  return {
+    deleted: deletedChanges > 0,
+    deletedKind: deletedChanges > 0 ? existing.kind : null,
+    user: updatedUser,
+  };
 }
 
 export async function clearAllUserClips(params: {
   readonly db: D1Database;
   readonly userId: UserId;
   readonly nowMs: number;
-}): Promise<{ readonly deletedCount: number; readonly user: UserRow }> {
+}): Promise<{
+  readonly deletedCount: number;
+  readonly deletedFileClipIds: readonly string[];
+  readonly user: UserRow;
+}> {
   const tombstoneExpiresAt = params.nowMs + LIMITS.TOMBSTONE_TTL_MS;
 
   const results = await params.db.batch([
+    params.db
+      .prepare(
+        `SELECT id AS clip_id FROM clips WHERE user_id = ?1 AND kind = 'file'
+         UNION
+         SELECT clip_id FROM file_uploads WHERE user_id = ?1`,
+      )
+      .bind(params.userId),
     params.db
       .prepare(
         `INSERT OR REPLACE INTO idempotency_tombstones (user_id, idempotency_key, clip_id, deleted_at, expires_at)
@@ -1907,6 +1964,8 @@ export async function clearAllUserClips(params: {
       .bind(params.userId, params.nowMs, tombstoneExpiresAt),
     params.db.prepare('DELETE FROM clip_blobs WHERE user_id = ?1').bind(params.userId),
     params.db.prepare('DELETE FROM clips WHERE user_id = ?1').bind(params.userId),
+    params.db.prepare('DELETE FROM clip_file_chunks WHERE user_id = ?1').bind(params.userId),
+    params.db.prepare('DELETE FROM file_uploads WHERE user_id = ?1').bind(params.userId),
     params.db
       .prepare(
         `UPDATE users
@@ -1928,7 +1987,9 @@ export async function clearAllUserClips(params: {
       .bind(params.nowMs),
   ]);
 
-  const deletedCount = results[2]?.meta.changes ?? 0;
+  const fileRows = (results[0]?.results ?? []) as Array<{ clip_id: string }>;
+  const deletedFileClipIds = fileRows.map((row) => row.clip_id);
+  const deletedCount = results[3]?.meta.changes ?? 0;
   const updatedUser = await getUserById(params.db, params.userId);
-  return { deletedCount, user: updatedUser };
+  return { deletedCount, deletedFileClipIds, user: updatedUser };
 }

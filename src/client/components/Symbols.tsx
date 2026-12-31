@@ -15,6 +15,8 @@ const paths = {
   edit: 'M5 15L17 3l4 4L9 19l-6 2zM14 6l4 4',
   paste: 'M8 5H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h8M16 5h2a2 2 0 0 1 2 2v1M8 3h8v4H8zM11 11h10v11H11z',
   image: 'M5 3h14q2 0 2 2v14q0 2-2 2H5q-2 0-2-2V5q0-2 2-2ZM3 17l5-5 4 4 5-6 4 5M8 7a1 1 0 1 0 .01 0',
+  file: 'M7 3h7l5 5v13a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1zM14 3v5h5',
+  download: 'M12 3v12m0 0l-5-5m5 5l5-5M4 19h16',
   send: 'M3 4l18 8-18 8 3-8zM6 12h14',
   copy: 'M9 9h12v12H9zM15 6V3H3v12h3',
   time: 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 7v5l3 2',

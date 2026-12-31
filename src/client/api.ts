@@ -1,3 +1,4 @@
+import { fileChunkPlainBytes } from '../shared/constants';
 import type { AllowedTtlSeconds } from '../shared/constants';
 import type {
   AdminOverviewResponse,
@@ -10,6 +11,7 @@ import type {
   ClipListResponse,
   CreateClipResponse,
   DeleteClipResponse,
+  FileUploadInitResponse,
   SessionResponse,
   SyncResponse,
   UserStatus,
@@ -105,6 +107,13 @@ async function fetchWithRetry(
       return response;
     } catch (error) {
       if (error instanceof ApiClientError) throw error;
+      if (
+        init.signal?.aborted ||
+        (error instanceof DOMException && error.name === 'AbortError') ||
+        (error instanceof Error && error.name === 'AbortError')
+      ) {
+        throw error;
+      }
       if (attempt < maxRetries) {
         attempt += 1;
         await new Promise((resolve) => setTimeout(resolve, 400 * 2 ** attempt));
@@ -112,6 +121,42 @@ async function fetchWithRetry(
       }
       throw new ApiClientError(0, 'NETWORK_ERROR', '网络连接异常，请检查网络后重试。');
     }
+  }
+}
+
+async function runWithConcurrency<T>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<void>,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (items.length === 0) return;
+  let cursor = 0;
+  let firstError: unknown = null;
+  const workerCount = Math.min(concurrency, items.length);
+
+  const runners = Array.from({ length: workerCount }, async () => {
+    while (true) {
+      if (firstError !== null) return;
+      if (signal?.aborted) {
+        firstError = new DOMException('Aborted', 'AbortError');
+        return;
+      }
+      const nextIndex = cursor;
+      cursor += 1;
+      if (nextIndex >= items.length) return;
+      try {
+        await worker(items[nextIndex]!);
+      } catch (err) {
+        if (firstError === null) firstError = err;
+        return;
+      }
+    }
+  });
+
+  await Promise.all(runners);
+  if (firstError !== null) {
+    throw firstError;
   }
 }
 
@@ -227,7 +272,7 @@ export class ClipBridgeApi {
   }
 
   async listClips(params: {
-    readonly kind: 'all' | 'text' | 'image';
+    readonly kind: 'all' | 'text' | 'image' | 'file';
     readonly cursor?: string | null;
     readonly limit?: number;
     readonly activity?: ActivityMode;
@@ -333,6 +378,207 @@ export class ClipBridgeApi {
       throw await parseErrorResponse(response);
     }
     return (await response.json()) as CreateClipResponse;
+  }
+
+  async uploadFile(params: {
+    readonly file: Blob;
+    readonly fileName: string;
+    readonly mimeType: string;
+    readonly deviceAlias: string;
+    readonly idempotencyKey: string;
+    readonly signal?: AbortSignal;
+    readonly onUploadStarted?: (uploadId: string) => void;
+    readonly onProgress?: (completed: number, total: number) => void;
+  }): Promise<CreateClipResponse> {
+    const initResponse = await this.request(
+      '/api/v1/clips/file',
+      {
+        method: 'POST',
+        headers: this.mutationHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          fileName: params.fileName,
+          mimeType: params.mimeType,
+          totalBytes: params.file.size,
+          deviceAlias: params.deviceAlias,
+          idempotencyKey: params.idempotencyKey,
+        }),
+        ...(params.signal ? { signal: params.signal } : {}),
+      },
+      1,
+      'interactive',
+    );
+    if (!initResponse.ok) {
+      throw await parseErrorResponse(initResponse);
+    }
+    const init = (await initResponse.json()) as FileUploadInitResponse;
+    if (init.status === 'complete' && init.clip) {
+      params.onProgress?.(init.chunkCount, init.chunkCount);
+      return {
+        clip: init.clip,
+        idempotentReplay: true,
+        revision: init.revision,
+        serverTime: init.serverTime,
+        usage: init.usage,
+      };
+    }
+
+    params.onUploadStarted?.(init.uploadId);
+
+    const received = new Set(init.receivedChunks);
+    const missingIndexes: number[] = [];
+    for (let index = 0; index < init.chunkCount; index += 1) {
+      if (!received.has(index)) {
+        missingIndexes.push(index);
+      }
+    }
+    let completed = init.chunkCount - missingIndexes.length;
+    if (completed > 0) {
+      params.onProgress?.(completed, init.chunkCount);
+    }
+
+    const chunkAbort = new AbortController();
+    const forwardAbort = () => chunkAbort.abort();
+    params.signal?.addEventListener('abort', forwardAbort, { once: true });
+    if (params.signal?.aborted) chunkAbort.abort();
+
+    try {
+      await runWithConcurrency(
+        missingIndexes,
+        3,
+        async (index) => {
+          const start = index * init.chunkSize;
+          const size = fileChunkPlainBytes(init.totalBytes, index, init.chunkSize);
+          const chunkResponse = await this.request(
+            `/api/v1/clips/file/uploads/${encodeURIComponent(init.uploadId)}/chunks/${index}`,
+            {
+              method: 'PUT',
+              headers: this.mutationHeaders({ 'Content-Type': 'application/octet-stream' }),
+              body: params.file.slice(start, start + size),
+              signal: chunkAbort.signal,
+            },
+            1,
+            'interactive',
+          );
+          if (!chunkResponse.ok) {
+            chunkAbort.abort();
+            throw await parseErrorResponse(chunkResponse);
+          }
+          completed += 1;
+          params.onProgress?.(completed, init.chunkCount);
+        },
+        chunkAbort.signal,
+      );
+    } finally {
+      params.signal?.removeEventListener('abort', forwardAbort);
+    }
+
+    const completeResponse = await this.request(
+      `/api/v1/clips/file/uploads/${encodeURIComponent(init.uploadId)}/complete`,
+      {
+        method: 'POST',
+        headers: this.mutationHeaders(),
+        ...(params.signal ? { signal: params.signal } : {}),
+      },
+      1,
+      'interactive',
+    );
+    if (!completeResponse.ok) {
+      throw await parseErrorResponse(completeResponse);
+    }
+    return (await completeResponse.json()) as CreateClipResponse;
+  }
+
+  async abortFileUpload(uploadId: string): Promise<void> {
+    const response = await this.request(
+      `/api/v1/clips/file/uploads/${encodeURIComponent(uploadId)}`,
+      {
+        method: 'DELETE',
+        headers: this.mutationHeaders(),
+      },
+      0,
+      'interactive',
+    );
+    if (!response.ok && response.status !== 404) {
+      throw await parseErrorResponse(response);
+    }
+  }
+
+  async downloadFileClip(
+    clip: {
+      readonly id: string;
+      readonly fileName: string;
+      readonly chunkCount: number;
+      readonly payloadBytes: number;
+    },
+    options?: {
+      readonly signal?: AbortSignal;
+      readonly onProgress?: (completed: number, total: number) => void;
+      readonly onObjectUrl?: (url: string) => void;
+    },
+  ): Promise<void> {
+    const parts = new Array<ArrayBuffer>(clip.chunkCount);
+    const indexes = Array.from({ length: clip.chunkCount }, (_, i) => i);
+    let completed = 0;
+
+    const downloadAbort = new AbortController();
+    const forwardAbort = () => downloadAbort.abort();
+    options?.signal?.addEventListener('abort', forwardAbort, { once: true });
+    if (options?.signal?.aborted) downloadAbort.abort();
+
+    try {
+      await runWithConcurrency(
+        indexes,
+        3,
+        async (index) => {
+          const response = await this.request(
+            `/api/v1/clips/${encodeURIComponent(clip.id)}/file/chunks/${index}`,
+            { method: 'GET', signal: downloadAbort.signal },
+            1,
+            'interactive',
+          );
+          if (!response.ok) {
+            downloadAbort.abort();
+            throw await parseErrorResponse(response);
+          }
+          parts[index] = await response.arrayBuffer();
+          completed += 1;
+          options?.onProgress?.(completed, clip.chunkCount);
+        },
+        downloadAbort.signal,
+      );
+    } finally {
+      options?.signal?.removeEventListener('abort', forwardAbort);
+    }
+
+    if (options?.signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+
+    let totalBytes = 0;
+    for (let i = 0; i < clip.chunkCount; i += 1) {
+      const part = parts[i];
+      if (!part) {
+        throw new ApiClientError(500, 'FILE_DOWNLOAD_INCOMPLETE', '文件分块不完整，请重试。');
+      }
+      totalBytes += part.byteLength;
+    }
+    if (totalBytes !== clip.payloadBytes) {
+      throw new ApiClientError(500, 'FILE_DOWNLOAD_INCOMPLETE', '下载的文件大小校验失败，请重试。');
+    }
+
+    const blob = new Blob(parts, { type: 'application/octet-stream' });
+    const url = URL.createObjectURL(blob);
+    options?.onObjectUrl?.(url);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = clip.fileName || 'file';
+    anchor.rel = 'noopener';
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    if (!options?.onObjectUrl) {
+      window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
+    }
   }
 
   async deleteClip(clipId: string): Promise<DeleteClipResponse> {

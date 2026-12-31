@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { getKeyRing } from '../src/worker/crypto';
 import {
   MIGRATION_0002_SQL,
+  MIGRATION_0003_SQL,
   applyMigrationSql,
   createTestHarness,
   createTestPng,
@@ -460,8 +461,9 @@ describe('Multi-user sessions, sliding renewal, revocation, login rate limits, a
         .bind(legacyImgClipId, legacyUserId, encThumb.keyVersion, encThumb.nonce, encThumb.ciphertext),
     ]);
 
-    // 2. Apply incremental migration 0002_multi_user.sql on top of populated v1 DB!
+    // 2. Apply incremental migrations on top of the populated v1 DB.
     await applyMigrationSql(harness.db, MIGRATION_0002_SQL);
+    await applyMigrationSql(harness.db, MIGRATION_0003_SQL);
 
     // 3. Same email with DIFFERENT Access subject MUST be rejected (no email-only takeover!)
     const rogueSubToken = await harness.issueAccessToken({

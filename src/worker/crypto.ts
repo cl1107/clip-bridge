@@ -97,6 +97,17 @@ function buildAad(params: {
   );
 }
 
+function buildFileChunkAad(params: {
+  readonly userId: string;
+  readonly clipId: string;
+  readonly chunkIndex: number;
+  readonly expiresAt: number;
+}): Uint8Array {
+  return textEncoder.encode(
+    `clip-bridge:file:v1|${params.userId}|${params.clipId}|${params.chunkIndex}|${params.expiresAt}`,
+  );
+}
+
 function buildCsrfMessage(binding: CsrfBinding): Uint8Array {
   return textEncoder.encode(
     `clip-bridge:csrf:v2|${binding.scope}|${binding.userId}|${binding.bindingId}|${binding.issuedAt}`,
@@ -273,6 +284,59 @@ export class KeyRing {
       return new Uint8Array(decrypted);
     } catch {
       throw new AppError(500, 'DECRYPTION_FAILED', '内容解密或完整性校验失败。');
+    }
+  }
+
+  async encryptFileChunk(params: {
+    readonly plaintext: Uint8Array;
+    readonly userId: string;
+    readonly clipId: string;
+    readonly chunkIndex: number;
+    readonly expiresAt: number;
+  }): Promise<EncryptedBlobPayload> {
+    const keyVersion = this.currentVersion;
+    const { aesKey } = await this.getVersionKeys(keyVersion);
+    const nonce = crypto.getRandomValues(new Uint8Array(12));
+    const encrypted = await crypto.subtle.encrypt(
+      {
+        name: 'AES-GCM',
+        iv: nonce,
+        additionalData: buildFileChunkAad(params),
+        tagLength: 128,
+      },
+      aesKey,
+      params.plaintext,
+    );
+    return { keyVersion, nonce, ciphertext: new Uint8Array(encrypted) };
+  }
+
+  async decryptFileChunk(params: {
+    readonly keyVersion: string;
+    readonly nonce: Uint8Array;
+    readonly ciphertext: Uint8Array;
+    readonly userId: string;
+    readonly clipId: string;
+    readonly chunkIndex: number;
+    readonly expiresAt: number;
+  }): Promise<Uint8Array> {
+    if (params.nonce.byteLength !== 12 || params.ciphertext.byteLength < 16) {
+      throw new AppError(500, 'DECRYPTION_FAILED', '文件分块密文格式校验失败。');
+    }
+    const { aesKey } = await this.getVersionKeys(params.keyVersion);
+    try {
+      const decrypted = await crypto.subtle.decrypt(
+        {
+          name: 'AES-GCM',
+          iv: params.nonce,
+          additionalData: buildFileChunkAad(params),
+          tagLength: 128,
+        },
+        aesKey,
+        params.ciphertext,
+      );
+      return new Uint8Array(decrypted);
+    } catch {
+      throw new AppError(500, 'DECRYPTION_FAILED', '文件分块解密或完整性校验失败。');
     }
   }
 

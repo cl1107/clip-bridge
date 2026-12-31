@@ -30,6 +30,18 @@ import {
   type RuntimeConfig,
 } from './config';
 import { getKeyRing, type KeyRing } from './crypto';
+import {
+  abortFileUpload,
+  completeFileUpload,
+  deleteClipPrefixesBestEffort,
+  initFileUpload,
+  purgeExpiredFileUploads,
+  putFileChunk,
+  readFileChunk,
+  requireFilesBucket,
+  sanitizeDeclaredMime,
+  sanitizeFileName,
+} from './fileTransfer';
 import { validateImageBinary } from './imageValidation';
 import { hashPassword, sha256Hex, validatePasswordStrength, verifyPassword } from './password';
 import {
@@ -234,6 +246,7 @@ function sessionCookieHeaders(params: {
 
 async function buildUserSessionResponse(params: {
   readonly db: D1Database;
+  readonly filesEnabled: boolean;
   readonly config: RuntimeConfig;
   readonly keyRing: KeyRing;
   readonly user: UserRow;
@@ -288,6 +301,7 @@ async function buildUserSessionResponse(params: {
       maxBytes: params.user.max_bytes,
       defaultTtl,
       maxTtl,
+      filesEnabled: params.filesEnabled,
     }),
     ...(initialClips ? { initialClips } : {}),
   };
@@ -654,6 +668,7 @@ export function createApp(deps: AppDeps = {}) {
         const freshUser: UserRow = { ...user, last_login_at: nowMs };
         const body = await buildUserSessionResponse({
           db: env.DB,
+          filesEnabled: Boolean(env.FILES),
           config,
           keyRing,
           user: freshUser,
@@ -727,6 +742,7 @@ export function createApp(deps: AppDeps = {}) {
         const withClips = url.searchParams.get('withClips') === '1';
         const body = await buildUserSessionResponse({
           db: env.DB,
+          filesEnabled: Boolean(env.FILES),
           config,
           keyRing,
           user,
@@ -789,6 +805,7 @@ export function createApp(deps: AppDeps = {}) {
 
         const body = await buildUserSessionResponse({
           db: env.DB,
+          filesEnabled: Boolean(env.FILES),
           config,
           keyRing,
           user: changed.user,
@@ -859,8 +876,8 @@ export function createApp(deps: AppDeps = {}) {
       if (pathname === '/api/v1/clips') {
         if (method === 'GET') {
           const kindRaw = url.searchParams.get('kind') ?? 'all';
-          if (kindRaw !== 'all' && kindRaw !== 'text' && kindRaw !== 'image') {
-            throw new AppError(400, 'INVALID_KIND', '筛选类型仅支持 all、text 或 image。');
+          if (kindRaw !== 'all' && kindRaw !== 'text' && kindRaw !== 'image' && kindRaw !== 'file') {
+            throw new AppError(400, 'INVALID_KIND', '筛选类型仅支持 all、text、image 或 file。');
           }
           const limitRaw = url.searchParams.get('limit');
           let limit: number = LIMITS.DEFAULT_PAGE_SIZE;
@@ -914,6 +931,20 @@ export function createApp(deps: AppDeps = {}) {
             db: env.DB,
             userId: user.id,
             nowMs,
+          });
+          await deleteClipPrefixesBestEffort({
+            bucket: env.FILES,
+            userId: user.id,
+            clipIds: result.deletedFileClipIds,
+            onError: () => {
+              log({
+                level: 'error',
+                event: 'r2_delete_failed',
+                requestId,
+                method,
+                path: pathname,
+              });
+            },
           });
           const body: ClearAllResponse = {
             deletedCount: result.deletedCount,
@@ -1083,6 +1114,112 @@ export function createApp(deps: AppDeps = {}) {
         return jsonResponse(body, created.idempotentReplay ? 200 : 201, renewedCookieHeaders);
       }
 
+      if (pathname === '/api/v1/clips/file') {
+        if (method !== 'POST') throw new AppError(405, 'METHOD_NOT_ALLOWED', '不支持的请求方法。');
+        const bucket = requireFilesBucket(env.FILES);
+        const payload = await parseJsonObject(request, 8 * 1024);
+        const rawTotalBytes = payload['totalBytes'];
+        const totalBytes = typeof rawTotalBytes === 'number' ? rawTotalBytes : Number.NaN;
+        const created = await initFileUpload({
+          db: env.DB,
+          bucket,
+          user,
+          config,
+          nowMs,
+          fileName: sanitizeFileName(payload['fileName']),
+          mimeType: sanitizeDeclaredMime(payload['mimeType']),
+          totalBytes,
+          deviceAlias: sanitizeDeviceAlias(payload['deviceAlias']),
+          idempotencyKey: parseIdempotencyKey(payload['idempotencyKey']),
+          ...(deps.getDbSizeOverride ? { getDbSizeOverride: deps.getDbSizeOverride } : {}),
+        });
+        return jsonResponse(created, created.idempotentReplay ? 200 : 201, renewedCookieHeaders);
+      }
+
+      const fileUploadAbort = /^\/api\/v1\/clips\/file\/uploads\/(upl_[a-f0-9]{32})$/.exec(pathname);
+      if (fileUploadAbort) {
+        if (method !== 'DELETE') throw new AppError(405, 'METHOD_NOT_ALLOWED', '不支持的请求方法。');
+        const bucket = requireFilesBucket(env.FILES);
+        const result = await abortFileUpload({
+          db: env.DB,
+          bucket,
+          userId: user.id,
+          uploadId: fileUploadAbort[1] ?? '',
+          nowMs,
+        });
+        return jsonResponse(result, 200, renewedCookieHeaders);
+      }
+
+      const fileChunkUpload = /^\/api\/v1\/clips\/file\/uploads\/(upl_[a-f0-9]{32})\/chunks\/(\d{1,6})$/.exec(
+        pathname,
+      );
+      if (fileChunkUpload) {
+        if (method !== 'PUT') throw new AppError(405, 'METHOD_NOT_ALLOWED', '不支持的请求方法。');
+        const bucket = requireFilesBucket(env.FILES);
+        const uploadId = fileChunkUpload[1] ?? '';
+        const chunkIndex = Number.parseInt(fileChunkUpload[2] ?? '', 10);
+        const contentType = request.headers.get('Content-Type')?.toLowerCase() ?? '';
+        if (!contentType.includes('application/octet-stream')) {
+          throw new AppError(415, 'UNSUPPORTED_MEDIA_TYPE', '文件分块必须使用 application/octet-stream。');
+        }
+        const plaintext = await readLimitedBody(request, LIMITS.FILE_CHUNK_BYTES);
+        const stored = await putFileChunk({
+          db: env.DB,
+          bucket,
+          keyRing,
+          userId: user.id,
+          uploadId,
+          chunkIndex,
+          plaintext,
+          nowMs,
+        });
+        return jsonResponse(stored, stored.alreadyStored ? 200 : 201, renewedCookieHeaders);
+      }
+
+      const fileComplete = /^\/api\/v1\/clips\/file\/uploads\/(upl_[a-f0-9]{32})\/complete$/.exec(pathname);
+      if (fileComplete) {
+        if (method !== 'POST') throw new AppError(405, 'METHOD_NOT_ALLOWED', '不支持的请求方法。');
+        const bucket = requireFilesBucket(env.FILES);
+        const completed = await completeFileUpload({
+          db: env.DB,
+          bucket,
+          user,
+          config,
+          uploadId: fileComplete[1] ?? '',
+          nowMs,
+          ...(deps.getDbSizeOverride ? { getDbSizeOverride: deps.getDbSizeOverride } : {}),
+        });
+        const body: CreateClipResponse = {
+          clip: completed.clip,
+          idempotentReplay: completed.idempotentReplay,
+          revision: completed.user.revision,
+          serverTime: nowMs,
+          usage: completed.usage,
+        };
+        return jsonResponse(body, completed.idempotentReplay ? 200 : 201, renewedCookieHeaders);
+      }
+
+      const fileDownload = /^\/api\/v1\/clips\/(clp_[a-f0-9]{32})\/file\/chunks\/(\d{1,6})$/.exec(pathname);
+      if (fileDownload) {
+        if (method !== 'GET') throw new AppError(405, 'METHOD_NOT_ALLOWED', '不支持的请求方法。');
+        const bucket = requireFilesBucket(env.FILES);
+        const bytes = await readFileChunk({
+          db: env.DB,
+          bucket,
+          keyRing,
+          userId: user.id,
+          clipId: fileDownload[1] ?? '',
+          chunkIndex: Number.parseInt(fileDownload[2] ?? '', 10),
+        });
+        const headers = new Headers(renewedCookieHeaders);
+        headers.set('Content-Type', 'application/octet-stream');
+        headers.set('Content-Length', String(bytes.byteLength));
+        headers.set('Content-Disposition', 'attachment');
+        headers.set('X-Content-Type-Options', 'nosniff');
+        applyApiSecurityHeaders(headers);
+        return new Response(bytes, { status: 200, headers });
+      }
+
       const clipMatch = /^\/api\/v1\/clips\/([^/]+)(?:\/(thumb|image))?$/.exec(pathname);
       if (clipMatch) {
         const clipId = clipMatch[1] ?? '';
@@ -1108,11 +1245,13 @@ export function createApp(deps: AppDeps = {}) {
               clip:
                 detail.kind === 'text'
                   ? { ...detail.summary, text: detail.text }
-                  : {
-                      ...detail.summary,
-                      imageUrl: `/api/v1/clips/${clipId}/image`,
-                      thumbUrl: `/api/v1/clips/${clipId}/thumb`,
-                    },
+                  : detail.kind === 'file'
+                    ? detail.summary
+                    : {
+                        ...detail.summary,
+                        imageUrl: `/api/v1/clips/${clipId}/image`,
+                        thumbUrl: `/api/v1/clips/${clipId}/thumb`,
+                      },
               serverTime: nowMs,
             };
             return jsonResponse(responseBody, 200, renewedCookieHeaders);
@@ -1127,6 +1266,22 @@ export function createApp(deps: AppDeps = {}) {
             });
             if (!result.deleted) {
               throw new AppError(404, 'CLIP_NOT_FOUND', '记录不存在或已删除。');
+            }
+            if (result.deletedKind === 'file') {
+              await deleteClipPrefixesBestEffort({
+                bucket: env.FILES,
+                userId: user.id,
+                clipIds: [clipId],
+                onError: () => {
+                  log({
+                    level: 'error',
+                    event: 'r2_delete_failed',
+                    requestId,
+                    method,
+                    path: pathname,
+                  });
+                },
+              });
             }
             const body: DeleteClipResponse = {
               deleted: true,
@@ -1208,6 +1363,8 @@ export function createApp(deps: AppDeps = {}) {
         break;
       }
     }
+
+    await purgeExpiredFileUploads({ db: env.DB, bucket: env.FILES, nowMs });
 
     log({
       level: 'info',

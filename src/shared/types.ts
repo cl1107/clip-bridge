@@ -1,6 +1,6 @@
 import type { AllowedTtlSeconds, SupportedImageMime } from './constants';
 
-export type ClipKind = 'text' | 'image';
+export type ClipKind = 'text' | 'image' | 'file';
 export type UserRole = 'user' | 'super_admin';
 export type UserStatus = 'active' | 'disabled';
 export type SyncMode = 'normal' | 'degraded' | 'manual_only';
@@ -28,6 +28,9 @@ export interface LimitsConfigSnapshot {
   readonly imageMaxLongEdge: number;
   readonly imageProcessedMaxBytes: number;
   readonly thumbMaxBytes: number;
+  readonly fileMaxBytes: number;
+  readonly fileChunkBytes: number;
+  readonly filesEnabled: boolean;
   readonly userMaxItems: number;
   readonly userMaxBytes: number;
   readonly rateLimitPerMinute: number;
@@ -109,7 +112,15 @@ export interface ImageClipSummary extends ClipSummaryBase {
   readonly thumbBytes: number;
 }
 
-export type ClipSummary = TextClipSummary | ImageClipSummary;
+export interface FileClipSummary extends ClipSummaryBase {
+  readonly kind: 'file';
+  readonly mimeType: string;
+  readonly fileName: string;
+  readonly chunkCount: number;
+  readonly chunkSize: number;
+}
+
+export type ClipSummary = TextClipSummary | ImageClipSummary | FileClipSummary;
 
 export interface TextClipDetail extends TextClipSummary {
   readonly text: string;
@@ -120,7 +131,25 @@ export interface ImageClipDetail extends ImageClipSummary {
   readonly thumbUrl: string;
 }
 
-export type ClipDetail = TextClipDetail | ImageClipDetail;
+export type FileClipDetail = FileClipSummary;
+
+export type ClipDetail = TextClipDetail | ImageClipDetail | FileClipDetail;
+
+export interface FileUploadInitResponse {
+  readonly uploadId: string;
+  readonly clipId: string;
+  readonly chunkSize: number;
+  readonly chunkCount: number;
+  readonly totalBytes: number;
+  readonly fileName: string;
+  readonly receivedChunks: readonly number[];
+  readonly status: 'pending' | 'complete';
+  readonly clip?: ClipSummary;
+  readonly idempotentReplay: boolean;
+  readonly revision: number;
+  readonly serverTime: number;
+  readonly usage: UsageSnapshot;
+}
 
 export interface ClipListResponse {
   readonly items: readonly ClipSummary[];

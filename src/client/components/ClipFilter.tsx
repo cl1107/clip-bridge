@@ -1,9 +1,10 @@
 import { useRef, useState, type PointerEvent } from 'react';
 
-const options = [['all', '全部'], ['text', '文本'], ['image', '图片']] as const;
-type Kind = typeof options[number][0];
+const options = [['all', '全部'], ['text', '文本'], ['image', '图片'], ['file', '文件']] as const;
+export type FilterKind = (typeof options)[number][0];
+const optionCount = options.length;
 
-export function ClipFilter({ value, onChange }: { value: Kind; onChange: (kind: Kind) => void }) {
+export function ClipFilter({ value, onChange }: { value: FilterKind; onChange: (kind: FilterKind) => void }) {
   const group = useRef<HTMLDivElement>(null);
   const startX = useRef(0);
   const [position, setPosition] = useState<number | null>(null);
@@ -11,7 +12,7 @@ export function ClipFilter({ value, onChange }: { value: Kind; onChange: (kind: 
 
   function offset(event: PointerEvent<HTMLDivElement>) {
     const rect = event.currentTarget.getBoundingClientRect();
-    return Math.min(2, Math.max(0, 3 * (event.clientX - rect.left) / rect.width - 0.5));
+    return Math.min(optionCount - 1, Math.max(0, optionCount * (event.clientX - rect.left) / rect.width - 0.5));
   }
 
   function choose(index: number) {
@@ -37,8 +38,8 @@ export function ClipFilter({ value, onChange }: { value: Kind; onChange: (kind: 
       }}
       onLostPointerCapture={() => setPosition(null)}
       onKeyDown={event => {
-        const next = { ArrowLeft: (selected + 2) % 3, ArrowUp: (selected + 2) % 3,
-          ArrowRight: (selected + 1) % 3, ArrowDown: (selected + 1) % 3, Home: 0, End: 2 };
+        const next = { ArrowLeft: (selected + optionCount - 1) % optionCount, ArrowUp: (selected + optionCount - 1) % optionCount,
+          ArrowRight: (selected + 1) % optionCount, ArrowDown: (selected + 1) % optionCount, Home: 0, End: optionCount - 1 };
         if (!Object.hasOwn(next, event.key)) return;
         event.preventDefault();
         choose(next[event.key as keyof typeof next]);
